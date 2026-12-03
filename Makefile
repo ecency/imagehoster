@@ -33,7 +33,7 @@ test: node_modules
 
 .PHONY: ci-test
 ci-test: node_modules reports
-	yarn audit
+	node scripts/audit-gate.js
 	eslint 'src/**/*.ts'
 	NODE_ENV=test nyc -r lcov -e .ts -i ts-node/register \
 		--report-dir reports/coverage \

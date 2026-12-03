@@ -23,10 +23,12 @@ make                     # Same as make lib
 ### Testing and Quality
 ```bash
 make test                # Run unit tests (optionally: make test grep='pattern')
-make ci-test             # Run full CI test suite (audit, lint, coverage)
+make ci-test             # Run full CI test suite (audit gate, lint, coverage)
 make coverage            # Run tests with HTML coverage report in reports/coverage
-make lint                # Auto-fix linting issues with tslint
+make lint                # Auto-fix linting issues with eslint
 ```
+
+The audit step is `scripts/audit-gate.js`. It fails on any high or critical advisory, dev dependencies included, unless `scripts/audit-allowlist.json` lists its GHSA id for that package and the top-level dependency it comes through, with the reason. Moderate and low advisories are counted but do not fail, and a listed id that is no longer reported is printed for removal. The list holds sharp's advisories about its bundled libvips/libheif/librsvg (the image compiles sharp against its own build; clearing them needs a sharp major bump and a corpus A/B) and tar under node-gyp (build time only; tar 8 breaks node-gyp's header install).
 
 ### Running Single Test
 ```bash
