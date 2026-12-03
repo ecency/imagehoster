@@ -1,5 +1,4 @@
 // utils/image-resizer.ts
-import Sharp from 'sharp'
 import type {Metadata} from 'sharp'
 import { runEncode } from './encode-limit'
 import { AVIF_EFFORT } from './constants'

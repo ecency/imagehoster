@@ -33,7 +33,6 @@
  * animation, so asking libvips whether it lost one is not an independent answer.
  */
 
-import Sharp from 'sharp'
 import type {Metadata, Sharp as SharpImage} from 'sharp'
 
 import {
