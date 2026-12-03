@@ -86,7 +86,14 @@ function evaluate({stdout, stderr, status}, allowlist) {
         return fail('audit gate: yarn audit produced no summary')
     }
 
-    const vulnerabilities = summary.vulnerabilities || {}
+    // A summary without its counts would read as a clean audit.
+    const vulnerabilities = summary.vulnerabilities
+    const wellFormed = vulnerabilities && typeof vulnerabilities === 'object'
+        && Object.keys(SEVERITY_BITS).every((severity) => Number.isInteger(vulnerabilities[severity]))
+        && Number.isInteger(summary.totalDependencies)
+    if (!wellFormed) {
+        return fail(`audit gate: yarn audit summary has no severity counts: ${ JSON.stringify(summary) }`)
+    }
     const expectedStatus = Object.keys(SEVERITY_BITS)
         .reduce((bits, severity) => (vulnerabilities[severity] ? bits | SEVERITY_BITS[severity] : bits), 0)
     if (status !== expectedStatus) {
