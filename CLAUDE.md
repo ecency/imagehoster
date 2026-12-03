@@ -78,6 +78,7 @@ NODE_ENV=test mocha --require ts-node/register test/[filename].ts --grep 'test p
 - Reputation threshold check (min 10 reputation)
 - Max image size: 20MB (`max_image_size`, configurable) — applies to both uploads and proxied fetches
 - Multipart parsing with Busboy, single file per request
+- HiveSigner tokens (`/hs` routes): the signed message type must be `login`, `posting`, `offline`, `code` or `refresh`, and it must name an `app`. A message carrying a `code_challenge` key (any value, null and empty included) is refused: it is a PKCE code, valid only through HiveSigner's token exchange, which checks the verifier the upload never sees (#85)
 - Content hash stored as multihash identifier
 
 **Storage Abstraction** (src/common.ts, src/s3-store.ts)
@@ -231,6 +232,7 @@ Tests in `test/` directory use Mocha + ts-node. Key test files:
 - `test/blur-placeholder.ts` - A failed blur render answers a transparent pixel, never the original
 - `test/variant-guard.ts`, `test/encode-shed.ts` - Variant-walk guard, bounded encode queue
 - `test/utils.ts` - Utility function tests
+- `test/audit-gate.ts` - The `ci-test` audit gate and its allowlist matching
 - `test/store.ts` - Blob store operations
 - `test/ratelimit.ts` - Rate limiting
 - `test/s3-store.ts` - S3 store implementation
@@ -249,6 +251,10 @@ Note: `--exit` flag kept on Mocha as a safety net against any hanging sockets. A
 - TypeScript 5.7 with `noImplicitAny: false`
 - Compiled output in `lib/`, version.js auto-generated with git hash + timestamp
 - Redis v4 in native mode (no legacyMode), fail-closed on disconnect
+- sharp 0.35 under `moduleResolution: node`: its types are the ESM declarations, so there is no `Sharp.` namespace. Import types by name (`import type {Metadata, Sharp as SharpImage} from 'sharp'`). Removed options are type errors, which is how a silently ignored one (`failOnError`) shows up
+- libvips reports an AVIF as format `heif` with compression `av1`; `heif` alone is not HEIC. sharp's `FormatEnum` type has no `avif` key
+- Local and CI tests run sharp's prebuilt libvips, not the image's. Its libaom is newer, so AVIF bytes and sizes in tests differ from production (`tune: 'auto'` resolves to a different metric). Never pin AVIF byte sizes in a test, and A/B any libaom bump in the Dockerfile on its own
+- libvips threads: the service sets `Sharp.concurrency(sharp_concurrency)` (default 1) itself. From 0.35.3 sharp no longer clamps to 1 when `MALLOC_ARENA_MAX` is set, which the Dockerfile does (`test/sharp-concurrency.ts`)
 - ESM-only packages: `file-type` is pinned EXACTLY to 21.3.4 (the GHSA-5v7r-6r5c-r473 fix). It is ESM-only and is loaded through `require()` of ESM, which is on by default from Node 22.12 (the `engines` floor; production runs 24), and which breaks if a release adds top-level await, so bump it deliberately; types come from `src/types/file-type`. `multihashes` and `stream-head` stay on CJS-compatible versions
 
 ### Variant-walk guard
@@ -262,8 +268,8 @@ Note: `--exit` flag kept on Mocha as a safety net against any hanging sockets. A
 
 ## Known Issues and Gotchas
 
-- Sharp cannot process some valid images (unusual JPEG encodings, truncated files) that browsers render fine — proxy serves original bytes as fallback (intentional, not a bug)
-- GIF/APNG resizing delegated to frontend CSS — proxy passes through at original dimensions to preserve animation (intentional trade-off)
+- Sharp cannot process some valid images (unusual JPEG encodings) that browsers render fine. The proxy then serves the original bytes (intentional, not a bug). The pipeline reads with `failOn: 'none'`, so a truncated JPEG renders as far as its data goes (`test/lenient-decode.ts`); a source whose metadata cannot be read at all still fails
+- Animations at or under `animated_passthrough_max_size`, and every APNG (libvips reads it as one page), pass through at original dimensions and are sized by frontend CSS. Larger GIF and animated WebP are re-rendered, unless a frame or pixel budget is exceeded, or the render is not smaller or declares a different frame count; those pass through too (see src/animated.ts)
 - Images are fully buffered in memory (up to 60MB+ per request) — no streaming pipeline
 - Proxy and avatar/cover use different key formats for the same store (multihash base58 vs hex) — by design, not worth unifying (tiny overlap, different invalidation patterns, migration risk)
 - `ignorecache` and `invalidate` are both gated on the `x-invalidate-key` header against `invalidate_token`. An unauthenticated `ignorecache` is *neutralized*, not rejected: the parameter is dropped and the request resumes normal cache handling rather than 403ing, so a stray benign caller still gets its image. This is not a guaranteed cache hit — a genuine miss still fetches and renders, and Varnish passes these requests to the backend regardless. What the gate removes is the ability to force a miss on a variant that *is* cached. Blocking it at the edge would be separate configuration work.
