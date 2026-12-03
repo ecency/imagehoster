@@ -449,6 +449,15 @@ describe('hivesigner token in the Authorization header', function() {
         assert.deepEqual(viaHeader.body, viaPath.body)
     })
 
+    it('refuses a Bearer code that carries a PKCE challenge', async function() {
+        this.slow(1000)
+        const token = makeHsToken({author: 'hsplain', signer: testKeys.bar, type: 'code',
+            extra: {code_challenge: PKCE_CHALLENGES[0][1], code_challenge_method: 'S256'}})
+        const {response, body} = await uploadTo(data, port, '/hs', {Authorization: `Bearer ${ token }`})
+        assert.equal(response.statusCode, 400)
+        assert.equal(body.error.name, 'invalid_signature')
+    })
+
     it('uploads on POST /webp/hs with a Bearer token', async function() {
         this.slow(1000)
         const {response, body} = await uploadTo(data, port, '/webp/hs', {Authorization: `Bearer ${ token }`})
