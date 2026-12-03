@@ -24,9 +24,10 @@ const SEVERITY_BITS = {info: 1, low: 2, moderate: 4, high: 8, critical: 16}
 
 /**
  * Judge one `yarn audit --json` run. Returns `{ok, out, err}`: whether CI may
- * pass, and the lines to print to stdout and stderr.
+ * pass, and the lines to print to stdout and stderr. yarn writes advisories and
+ * the summary to stdout but its error records to stderr, so both are read.
  */
-function evaluate(stdout, status, allowlist) {
+function evaluate({stdout, stderr, status}, allowlist) {
     const out = []
     const err = []
     const fail = (...lines) => ({ok: false, out, err: err.concat(lines)})
@@ -48,14 +49,16 @@ function evaluate(stdout, status, allowlist) {
     const errors = []
     let summary
 
-    for (const line of stdout.split('\n')) {
-        if (!line.trim()) continue
-        let record
+    const records = (text) => (text || '').split('\n').flatMap((line) => {
+        if (!line.trim()) return []
         try {
-            record = JSON.parse(line)
+            return [JSON.parse(line)]
         } catch (_) {
-            continue
+            return []
         }
+    })
+
+    for (const record of records(stderr).concat(records(stdout))) {
         if (record.type === 'error') errors.push(String(record.data))
         if (record.type === 'auditSummary') summary = record.data
         if (record.type !== 'auditAdvisory') continue
@@ -123,7 +126,7 @@ if (require.main === module) {
         console.error(`audit gate: could not run yarn audit: ${ audit.error.message }`)
         process.exit(1)
     }
-    const result = evaluate(audit.stdout, audit.status, allowlist)
+    const result = evaluate(audit, allowlist)
     for (const line of result.out) console.log(line)
     for (const line of result.err) console.error(line)
     if (!result.ok) {

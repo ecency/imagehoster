@@ -17,22 +17,22 @@ function advisory(f: Finding) {
 }
 
 /** A yarn audit run as yarn v1 prints it: one record per path, then the summary, with the matching exit status. */
-function run(findings: Finding[], opts: {extra?: string[], summary?: any, status?: number} = {}) {
+function run(findings: Finding[], opts: {stderr?: string[], summary?: any, status?: number} = {}) {
     const vulnerabilities: {[k: string]: number} = {}
     for (const f of findings) vulnerabilities[f.severity] = (vulnerabilities[f.severity] || 0) + 1
     const summary = opts.summary !== undefined ? opts.summary : {vulnerabilities, totalDependencies: 10}
     const status = opts.status !== undefined ? opts.status : Object.keys(vulnerabilities)
         .reduce((bits, s) => bits | SEVERITY_BITS[s], 0)
-    const lines = findings.map(advisory).concat(opts.extra || [])
+    const lines = findings.map(advisory)
     if (summary) lines.push(JSON.stringify({type: 'auditSummary', data: summary}))
-    return {stdout: lines.join('\n') + '\n', status}
+    return {stdout: lines.join('\n') + '\n', stderr: (opts.stderr || []).join('\n'), status}
 }
 
 const ALLOW = [{module: 'tar', via: 'node-gyp', reason: 'build time only', ids: ['GHSA-tar1']}]
 const TAR = {id: 'GHSA-tar1', module: 'tar', path: 'node-gyp>tar', severity: 'high'}
 
-function judge(r: {stdout: string, status: number}, allowlist: any[] = ALLOW) {
-    return evaluate(r.stdout, r.status, allowlist)
+function judge(r: {stdout: string, stderr: string, status: number}, allowlist: any[] = ALLOW) {
+    return evaluate(r, allowlist)
 }
 
 describe('audit gate', function() {
@@ -83,7 +83,8 @@ describe('audit gate', function() {
     })
 
     it('fails on an error record even when the summary and records agree', function() {
-        const r = run([TAR], {extra: [JSON.stringify({type: 'error', data: 'request failed'})]})
+        // yarn's JSON reporter writes error records to stderr.
+        const r = run([TAR], {stderr: [JSON.stringify({type: 'error', data: 'request failed'})]})
         const result = judge(r)
         assert.equal(result.ok, false)
         assert.ok(result.err.some((l: string) => l.includes('request failed')))
@@ -93,6 +94,14 @@ describe('audit gate', function() {
         // yarn v1 exits 1 on an error, which no clean summary of these findings implies.
         assert.equal(judge(run([TAR], {status: 1})).ok, false)
         assert.equal(judge(run([], {status: 1})).ok, false)
+    })
+
+    it('fails on an error record when an info-only summary makes exit status 1 look right', function() {
+        const info = {id: 'GHSA-i', module: 'w', path: 'w', severity: 'info'}
+        assert.equal(judge(run([info])).ok, true)
+        const r = run([info], {stderr: [JSON.stringify({type: 'error', data: 'request failed'})]})
+        assert.equal(r.status, 1)
+        assert.equal(judge(r).ok, false)
     })
 
     it('fails an allowlist entry without a reason', function() {
