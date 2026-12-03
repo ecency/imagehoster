@@ -5,4 +5,11 @@
 const [major, minor] = process.versions.node.split('.').map(Number)
 const stripsTypes = major > 22 || (major === 22 && minor >= 6)
 
-module.exports = stripsTypes ? {'node-option': ['no-experimental-strip-types']} : {}
+// With node-option set, mocha builds the test process's Node flags from this
+// list alone and drops any given on the command line, so pass a debugger flag
+// (`mocha --inspect-brk ...`) through here.
+const debuggerFlags = process.argv.slice(2)
+    .filter((arg) => /^--(inspect(-brk|-wait|-port)?|debug-port)(=.*)?$/.test(arg))
+    .map((arg) => arg.slice(2))
+
+module.exports = stripsTypes ? {'node-option': ['no-experimental-strip-types', ...debuggerFlags]} : {}
