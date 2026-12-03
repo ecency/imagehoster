@@ -81,7 +81,7 @@ RUN cd /tmp && \
   ldconfig
 
 # Build libvips (image processing — links to our custom libheif)
-ARG LIBVIPS_VERSION=8.18.7
+ARG LIBVIPS_VERSION=8.18.8
 ENV PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib/x86_64-linux-gnu/pkgconfig
 RUN cd /tmp && \
   git clone --depth 1 --branch v${LIBVIPS_VERSION} https://github.com/libvips/libvips.git && \
@@ -119,19 +119,22 @@ COPY package.json yarn.lock ./
 # while nothing loaded it, and sharp.versions could not tell because the prebuilt
 # path reads a static versions file. A binding built here links libvips-cpp.so.42
 # by soname, reports the loaded library's real version, and a future sharp bump
-# whose minimum libvips is newer than ours fails at install instead of passing
-# with the wrong library. sharp does this by itself when it finds a global libvips
-# and node-addon-api + node-gyp (devDependencies); forcing it makes a missing
-# pkg-config path a build failure rather than a silent fall back to the prebuilt.
-# node-addon-api is pinned to 8.1.0 in package.json: sharp 0.33.x compiles its
-# binding as C++11 and node-addon-api 8.3+ requires C++17. Lift the pin with the
-# next sharp major.
-RUN SHARP_FORCE_GLOBAL_LIBVIPS=1 yarn install --frozen-lockfile
+# whose minimum libvips is newer than ours fails here (sharp's source refuses to
+# compile against an older libvips) instead of passing with the wrong library.
+# sharp 0.35 dropped its install script, so installing no longer compiles
+# anything: its own build script is run explicitly, with node-addon-api and
+# node-gyp from our devDependencies on PATH. Forcing the global libvips makes a
+# missing pkg-config path a build failure rather than a silent fall back to the
+# prebuilt.
+RUN yarn install --frozen-lockfile && \
+  cd node_modules/sharp && \
+  SHARP_FORCE_GLOBAL_LIBVIPS=1 PATH="/app/node_modules/.bin:$PATH" node install/build.js
 
 # Fail the build unless the compiled binding exists and links the custom chain.
 # The runtime stage repeats the proof by decoding a HEIC through it.
 RUN set -e; \
-  BINDING=node_modules/sharp/src/build/Release/sharp-linux-x64.node; \
+  SHARP_VERSION="$(node -p "require('./node_modules/sharp/package.json').version")"; \
+  BINDING="node_modules/sharp/src/build/Release/sharp-linux-x64-$SHARP_VERSION.node"; \
   test -f "$BINDING" || { echo "GUARD FAIL: sharp did not build from source (no $BINDING)"; \
     ls -la node_modules/sharp/src/build 2>/dev/null; exit 1; }; \
   readelf -d "$BINDING" | grep -q 'NEEDED.*\[libvips-cpp\.so\.42\]' || { \
@@ -157,9 +160,13 @@ RUN set -e; \
 # dead weight and a silent fallback: sharp tries src/build first and the prebuilt
 # second, so if the compiled binding ever went missing the service would come up
 # on the stock library with HEIC decode gone. yarn 1 also ignores the libc field
-# and installs the musl variants alongside the glibc ones. Remove the whole
-# namespace so that failure is loud and the image carries nothing it cannot load.
-RUN rm -rf node_modules/@img && test ! -e node_modules/@img
+# and installs the musl variants alongside the glibc ones. Remove every prebuilt
+# package (sharp-*, sharp-libvips-*, the wasm32 ones) so that failure is loud and
+# the image carries nothing it cannot load. Not the whole @img namespace:
+# @img/colour is a runtime dependency of sharp itself.
+RUN rm -rf node_modules/@img/sharp-* && \
+  test -z "$(ls -d node_modules/@img/sharp-* 2>/dev/null)" && \
+  test -d node_modules/@img/colour
 
 COPY . .
 RUN make lib

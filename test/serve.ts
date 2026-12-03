@@ -92,6 +92,21 @@ describe('serve', function() {
         assert.equal(res.headers['content-type'], 'image/png')
     })
 
+    // libvips reports both as format 'heif'; only the compression tells them apart.
+    it('serves an uploaded AVIF as image/avif and an HEIC as image/heif', async function() {
+        this.slow(2000)
+        const avif = await sharp({create: {width: 16, height: 16, channels: 3, background: '#c33'}})
+            .avif().toBuffer()
+        const heic = fs.readFileSync(path.resolve(__dirname, 'test.heic'))
+        for (const [data, type] of [[avif, 'image/avif'], [heic, 'image/heif']] as const) {
+            const {body} = await uploadImage(data, port)
+            const [key] = body.url.split('/').slice(-2)
+            const res = await needle('get', `http://localhost:${port}/${key}/image`)
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], type)
+        }
+    })
+
     it('should return 404 for non-existent hash', async function() {
         // This test makes external HTTP fallback calls, so needs generous timeout
         this.slow(5000)

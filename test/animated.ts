@@ -3,6 +3,7 @@ import assert from 'assert'
 import * as http from 'http'
 import needle from 'needle'
 import sharp from 'sharp'
+import type {Sharp as SharpImage} from 'sharp'
 
 import {app} from './../src/app'
 import {
@@ -41,7 +42,7 @@ const negotiatedWebp = (over: Partial<ProxyOptions> = {}): ProxyOptions =>
 describe('animated sources', function() {
 
     /** The caller's encode runner, ungated: the queueing is not what these test. */
-    const encode = (image: sharp.Sharp) => image.toBuffer()
+    const encode = (image: SharpImage) => image.toBuffer()
 
 
     it('the fixture really is an animation, and big enough to be worth transforming', async function() {

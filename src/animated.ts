@@ -6,7 +6,7 @@
  * and ships a still. Passthrough is safe, and it is also why the LCP element of
  * a feed page could be a 1.5MB GIF that `?width=320` did nothing to.
  *
- * With the sharp/libvips this repo pins (sharp 0.33.5, libvips 8.15.3) an
+ * With the sharp/libvips this repo pins (sharp 0.35, libvips 8.18) an
  * animated resize does keep every frame, for the two formats libvips can both
  * read and write as animations: GIF and WebP. Everything else in this file is
  * there to make sure that is the only path we ever take.
@@ -33,7 +33,7 @@
  * animation, so asking libvips whether it lost one is not an independent answer.
  */
 
-import Sharp from 'sharp'
+import type {Metadata, Sharp as SharpImage} from 'sharp'
 
 import {
     ANIMATED_PASSTHROUGH_MAX_SIZE, MAX_ANIMATED_INPUT_PIXELS, MAX_ANIMATED_OUTPUT_PIXELS_GIF,
@@ -350,10 +350,10 @@ export function animatedRenderPlan(input: {
  */
 export async function renderAnimatedVariant(input: {
     bytes: Buffer,
-    metadata: Sharp.Metadata,
+    metadata: Metadata,
     options: ProxyOptions,
     acceptHeader: string,
-    encode: (image: Sharp.Sharp) => Promise<Buffer>,
+    encode: (image: SharpImage) => Promise<Buffer>,
     log: any,
     onFramesDropped?: (info: {
         reason: string,

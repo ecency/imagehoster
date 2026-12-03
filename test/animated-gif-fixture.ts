@@ -2,9 +2,9 @@
  * A real animated GIF89a, built here rather than committed as a binary.
  *
  * The animation tests need a source with a known frame count that is big enough
- * to be worth transforming, and the sharp/libvips this repo pins cannot write
- * one: it has no way to set a page height on a raw input, so anything it encodes
- * from scratch is a single-page image. So the container is written by hand,
+ * to be worth transforming. Written by hand rather than encoded with sharp, so
+ * the fixture does not depend on the encoder it is used to test (sharp before
+ * 0.34.3 could not encode one from scratch at all). The container is written by hand,
  * LZW and all. Frames are drawn either as flat bands (compresses like a sticker)
  * or as noise (compresses like a photographic GIF, which is what the multi-MB
  * ones in post bodies are).

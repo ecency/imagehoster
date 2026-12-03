@@ -1,16 +1,6 @@
 {
   "allow": [
     {
-      "module": "sharp",
-      "via": "sharp",
-      "reason": "These advisories are about the libvips, libheif and librsvg builds that sharp bundles. The Docker image compiles sharp against its own libvips and libheif and a patched librsvg (see Dockerfile), and its build guards refuse a binding linked to the bundled library. Clearing them means a sharp major bump, which changes encoder output and needs its own corpus A/B (#87).",
-      "ids": [
-        "GHSA-f88m-g3jw-g9cj",
-        "GHSA-rgj7-g3m4-5g8c",
-        "GHSA-wq5f-xc86-pv6w"
-      ]
-    },
-    {
       "module": "tar",
       "via": "node-gyp",
       "reason": "Never run by the service: node-gyp uses tar at image build time to unpack the Node headers it downloads to compile the sharp binding, never an untrusted archive. tar 8 fixes these but breaks node-gyp (\"extract needs input or file\"), and no node-gyp release takes tar 8 yet.",
