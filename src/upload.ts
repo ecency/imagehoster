@@ -187,6 +187,16 @@ async function storeUpload(ctx: KoaContext, key: string, data: Buffer, uploader:
 }
 
 /**
+ * A signed message carrying a `code_challenge` key (any value, null and empty
+ * included) is a PKCE code, good only through HiveSigner's token exchange,
+ * which checks the matching verifier. Upload never sees the verifier, so it
+ * refuses such a token; otherwise the challenge would protect nothing here.
+ */
+function hasPkceChallenge(signedMessage: object): boolean {
+    return Object.prototype.hasOwnProperty.call(signedMessage, 'code_challenge')
+}
+
+/**
  * Token from an `Authorization: Bearer <token>` header, or undefined when the
  * header is absent, uses another scheme or carries an empty token.
  */
@@ -267,6 +277,7 @@ export async function uploadHsHandler(ctx: KoaContext) {
         && ['login', 'posting', 'offline', 'code', 'refresh']
         .includes(signedMessage.type)
         && signedMessage.app
+        && !hasPkceChallenge(signedMessage)
     ) {
 
         const signature = tokenObj.signatures[0]
@@ -425,6 +436,7 @@ export async function uploadHandler(ctx: KoaContext) {
             && ['login', 'posting', 'offline', 'code', 'refresh']
               .includes(signedMessage.type)
             && signedMessage.app
+            && !hasPkceChallenge(signedMessage)
           ) {
                 // A token authenticates the account it names, and nothing else.
                 // Without this the app-signed branch below accepts a token minted

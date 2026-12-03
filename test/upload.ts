@@ -173,12 +173,19 @@ describe('upload', function() {
 })
 
 
+/** Any value of a code_challenge key makes a code PKCE-bound, so each must be refused. */
+const PKCE_CHALLENGES: Array<[string, any]> = [
+    ['real', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'],
+    ['null', null],
+    ['empty', ''],
+]
+
 /**
  * Build a HiveSigner access token the way the client does: base64url of the
  * token object, where the signature covers sha256 of the canonical message.
  */
-function makeHsToken(opts: {author: string, signer: any, app?: string, type?: string, timestamp?: number}) {
-    const signedMessage = {type: opts.type || 'posting', app: opts.app || 'ecency.app'}
+function makeHsToken(opts: {author: string, signer: any, app?: string, type?: string, timestamp?: number, extra?: object}) {
+    const signedMessage = {type: opts.type || 'posting', app: opts.app || 'ecency.app', ...opts.extra}
     const authors = [opts.author]
     const timestamp = opts.timestamp || 1700000000
     const message = JSON.stringify({signed_message: signedMessage, authors, timestamp})
@@ -301,6 +308,27 @@ describe('hivesigner upload auth', function() {
         assert.equal(response.statusCode, 400)
     })
 
+    it('accepts a signed code without a PKCE challenge', async function() {
+        this.slow(1000)
+        const token = makeHsToken({author: 'hsplain', signer: testKeys.bar, type: 'code'})
+        const {response} = await uploadWithHsToken(data, port, token)
+        assert.equal(response.statusCode, 200)
+    })
+
+    for (const [label, challenge] of PKCE_CHALLENGES) {
+        it(`rejects a signed code carrying a ${ label } code_challenge`, async function() {
+            // A PKCE code is good only through HiveSigner's token exchange, which
+            // checks the verifier. Upload never sees the verifier, so it refuses
+            // any code that carries a challenge key at all.
+            this.slow(1000)
+            const token = makeHsToken({author: 'hsplain', signer: testKeys.bar, type: 'code',
+                extra: {code_challenge: challenge, code_challenge_method: 'S256'}})
+            const {response, body} = await uploadWithHsToken(data, port, token)
+            assert.equal(response.statusCode, 400)
+            assert.equal(body.error.name, 'invalid_signature')
+        })
+    }
+
     it('keeps APP_ACCOUNT aligned with the delegation fixture', function() {
         assert.equal(APP_ACCOUNT, 'ecency.app')
     })
@@ -320,8 +348,8 @@ async function uploadWithHiveSigParam(data: Buffer, port: number, username: stri
 }
 
 /** Same token, but base64 rather than base64url: this path decodes it directly. */
-function makeHiveParamToken(opts: {author: string, signer: any}) {
-    const signedMessage = {type: 'posting', app: 'ecency.app'}
+function makeHiveParamToken(opts: {author: string, signer: any, type?: string, extra?: object}) {
+    const signedMessage = {type: opts.type || 'posting', app: 'ecency.app', ...opts.extra}
     const authors = [opts.author]
     const timestamp = 1700000000
     const message = JSON.stringify({signed_message: signedMessage, authors, timestamp})
@@ -358,6 +386,24 @@ describe('hivesigner token replay via the username path', function() {
         const {response} = await uploadWithHiveSigParam(data, port, 'hsdelegator', token)
         assert.equal(response.statusCode, 400)
     })
+
+    it('accepts a signed code without a PKCE challenge', async function() {
+        this.slow(1000)
+        const token = makeHiveParamToken({author: 'hsplain', signer: testKeys.bar, type: 'code'})
+        const {response} = await uploadWithHiveSigParam(data, port, 'hsplain', token)
+        assert.equal(response.statusCode, 200)
+    })
+
+    for (const [label, challenge] of PKCE_CHALLENGES) {
+        it(`rejects a signed code carrying a ${ label } code_challenge`, async function() {
+            this.slow(1000)
+            const token = makeHiveParamToken({author: 'hsplain', signer: testKeys.bar, type: 'code',
+                extra: {code_challenge: challenge, code_challenge_method: 'S256'}})
+            const {response, body} = await uploadWithHiveSigParam(data, port, 'hsplain', token)
+            assert.equal(response.statusCode, 400)
+            assert.equal(body.error.name, 'invalid_signature')
+        })
+    }
 
     it('still accepts a token whose author matches the username', async function() {
         this.slow(1000)
