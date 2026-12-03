@@ -11,6 +11,9 @@ function concurrencyIn(script: string): number {
         cwd: root,
         encoding: 'utf8',
         env: {...process.env, NODE_ENV: 'test', MALLOC_ARENA_MAX: '2'},
+        // Loading the service starts timers and clients: the script exits itself,
+        // and a hang still fails here instead of stalling the whole run.
+        timeout: 45 * 1000,
     })
     return Number(out.trim().split('\n').pop())
 }
@@ -24,10 +27,10 @@ describe('sharp concurrency', function() {
     it('sharp alone no longer clamps under MALLOC_ARENA_MAX, so the service must', function() {
         const cores = require('os').availableParallelism()
         if (cores < 2) { this.skip() }
-        assert.equal(concurrencyIn("console.log(require('sharp').concurrency())"), cores)
+        assert.equal(concurrencyIn("console.log(require('sharp').concurrency()); process.exit(0)"), cores)
     })
 
     it('stays at 1 per worker with MALLOC_ARENA_MAX set', function() {
-        assert.equal(concurrencyIn("console.log(require('./src/utils').getSharpConcurrency())"), 1)
+        assert.equal(concurrencyIn("console.log(require('./src/utils').getSharpConcurrency()); process.exit(0)"), 1)
     })
 })
