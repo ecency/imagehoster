@@ -5,6 +5,7 @@ import config from 'config'
 import {createHash} from 'crypto'
 import * as multihash from 'multihashes'
 import Sharp from 'sharp'
+import type {Metadata} from 'sharp'
 import {URL} from 'url'
 import {isArchiveStore, KoaContext, proxyStore, retentionStore, uploadStore} from './common'
 import {
@@ -785,7 +786,7 @@ async function handleProxy(ctx: KoaContext) {
         rendered = origin
     } else {
 
-        let metadata: Sharp.Metadata
+        let metadata: Metadata
         try {
             const metaResult = await getSharpMetadataWithRetry(
                 origin.bytes,

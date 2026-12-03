@@ -1,5 +1,6 @@
 // utils/image-resizer.ts
 import Sharp from 'sharp'
+import type {Metadata} from 'sharp'
 import { runEncode } from './encode-limit'
 import { AVIF_EFFORT } from './constants'
 import { APIError } from './error'
@@ -32,7 +33,7 @@ export async function resizeImageWithOptions(
 ): Promise<{ buffer: Buffer; contentType: string; isFallback: boolean }> {
     let isAnimated = contentType === 'image/gif' || contentType === 'image/apng'
 
-    let meta: Sharp.Metadata
+    let meta: Metadata
     let isFallback = false
     try {
         const { metadata, buffer, isFallback: fallbackUsed } = await import('./utils').then((mod) =>

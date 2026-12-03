@@ -28,7 +28,7 @@ make coverage            # Run tests with HTML coverage report in reports/covera
 make lint                # Auto-fix linting issues with eslint
 ```
 
-The audit step is `scripts/audit-gate.js`. It fails on any high or critical advisory, dev dependencies included, unless `scripts/audit-allowlist.json` lists its GHSA id for that package and the top-level dependency it comes through, with the reason. Moderate and low advisories are counted but do not fail, and a listed id that is no longer reported is printed for removal. The list holds sharp's advisories about its bundled libvips/libheif/librsvg (the image compiles sharp against its own build; clearing them needs a sharp major bump and a corpus A/B) and tar under node-gyp (build time only; tar 8 breaks node-gyp's header install).
+The audit step is `scripts/audit-gate.js`. It fails on any high or critical advisory, dev dependencies included, unless `scripts/audit-allowlist.json` lists its GHSA id for that package and the top-level dependency it comes through, with the reason. Moderate and low advisories are counted but do not fail, and a listed id that is no longer reported is printed for removal. The list holds tar under node-gyp (build time only; tar 8 breaks node-gyp's header install).
 
 ### Running Single Test
 ```bash
@@ -175,7 +175,7 @@ Environment variables can override TOML values (see config module docs).
 
 ### Docker
 Multi-stage Dockerfile with vips/heif/aom dependencies for image processing:
-- Build stages: Node 24 on Debian trixie. libvips 8.18.7, libheif 1.23.7, libaom 3.11.0, libde265 1.0.15 and dav1d 1.5.0 are built from source (dav1d is built but nothing links it), and sharp's binding is compiled against that libvips
+- Build stages: Node 24 on Debian trixie. libvips 8.18.8, libheif 1.23.7, libaom 3.11.0, libde265 1.0.15 and dav1d 1.5.0 are built from source (dav1d is built but nothing links it), and sharp's binding is compiled against that libvips. sharp 0.35 has no install script, so the Dockerfile runs its `install/build.js` itself after `yarn install`, then deletes the prebuilt `@img/sharp-*` packages (never `@img/colour`, which sharp needs at runtime). sharp's source refuses a libvips older than its `config.libvips` minimum, so a sharp bump that needs a newer libvips fails the build
 - Runtime stage: Node 24 trixie-slim with the Debian libraries libvips loads. librsvg (SVG sources) is the one decoder taken from Debian; a build guard requires the trixie-security package with the CVE-2026-96889 fix
 - libvips 8.18 decodes PNG with libpng, not libspng. libpng renders damaged PNG data leniently (`failOnError: false`) where libspng refused it, so a corrupt PNG is rendered rather than passed through as original bytes
 - Any codec or base change alters encoder output, and `/p/` responses are cached immutable for a year. A/B the new image against the running one on a real corpus (content type, dimensions, fallbacks, PSNR) before deploying

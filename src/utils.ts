@@ -10,6 +10,7 @@ import * as multihash from 'multihashes'
 import * as needle from 'needle'
 import * as path from 'path'
 import Sharp from 'sharp'
+import type {Metadata, Sharp as SharpImage} from 'sharp'
 import { URL } from 'url'
 
 import { domainBlacklist, imageBlacklist } from './blacklist'
@@ -21,16 +22,15 @@ import { logger } from './logger'
 /**
  * Pin how many threads libvips uses per operation.
  *
- * Sharp sets this to 1 on glibc, but only when it does NOT detect jemalloc
- * (node_modules/sharp/lib/utility.js). So the clamp this service depends on is a
- * side effect of allocator detection: preloading jemalloc, for any reason, would
- * silently restore libvips' default of one thread per core in every worker
- * process at once. With 6 workers on 12 hardware threads that is 72 pixel threads
- * competing for 12 cores, and nothing in the code would say why.
+ * Sharp sets this to 1 on glibc only when it detects neither jemalloc nor
+ * MALLOC_ARENA_MAX (node_modules/sharp/dist/utility.cjs, since 0.35.3). The
+ * Dockerfile sets MALLOC_ARENA_MAX, so from that release sharp alone leaves
+ * libvips at one thread per core in every worker process at once. With 6
+ * workers on 12 hardware threads that is 72 pixel threads competing for 12
+ * cores, and nothing in the code would say why.
  *
  * Setting it explicitly makes the invariant the service actually relies on
- * visible and independent of that detection. It is behaviour-neutral today: the
- * value it sets is the value already in effect.
+ * visible and independent of that detection (test/sharp-concurrency.ts).
  *
  * Anything non-finite or below 1 is coerced to 1, deliberately: libvips treats 0
  * as "keep the current value", which under a future preload would mean the
@@ -391,8 +391,8 @@ export async function getSharpMetadataWithRetry(
     // Without this the metadata-failure re-walk starts its own unbounded mirror
     // chain, on exactly the requests that are already slowest.
     deadlineAt?: number
-): Promise<{ buffer: Buffer; metadata: Sharp.Metadata; isFallback: boolean }> {
-    const image = Sharp(origData, { failOnError: false, limitInputPixels: MAX_INPUT_PIXELS })
+): Promise<{ buffer: Buffer; metadata: Metadata; isFallback: boolean }> {
+    const image = Sharp(origData, { failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS })
 
     try {
         const metadata = await image.metadata()
@@ -416,7 +416,7 @@ export async function getSharpMetadataWithRetry(
             throw err // rethrow original metadata error
         }
 
-        const fallbackImage = Sharp(fallback.res.body, { failOnError: false, limitInputPixels: MAX_INPUT_PIXELS })
+        const fallbackImage = Sharp(fallback.res.body, { failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS })
         try {
             const metadata = await fallbackImage.metadata()
             return { buffer: fallback.res.body, metadata, isFallback: fallback.isFallback }
@@ -824,7 +824,7 @@ export function needsMatchFallback(contentType: string, acceptHeader: string): b
  * go it is flattened onto white, since JPEG would otherwise composite it black.
  */
 export function applyMatchFallbackFormat(
-    image: Sharp.Sharp,
+    image: SharpImage,
     contentType: string,
     acceptHeader: string,
     hasAlpha?: boolean
@@ -1105,7 +1105,7 @@ export function resolveOutputBox(
 }
 
 export function applyProxyResize(
-    image: Sharp.Sharp,
+    image: SharpImage,
     metadata: {width?: number, height?: number, orientation?: number, exif?: Buffer},
     options: ProxyOptions,
     animated: boolean = false,
@@ -1153,7 +1153,7 @@ export function readExifOrientation(exif?: Buffer): number | undefined {
  * explicitly. sharp mirrors before it rotates, which the pairs below allow for.
  */
 export function applyOrientation(
-    image: Sharp.Sharp,
+    image: SharpImage,
     metadata: {orientation?: number, exif?: Buffer},
 ): void {
     const fallback = metadata.orientation === undefined ? readExifOrientation(metadata.exif) : undefined
@@ -1171,7 +1171,7 @@ export function applyOrientation(
 
 export function buildSharpPipeline(buffer: Buffer, animated: boolean = false, page?: number) {
     return Sharp(buffer, {
-        failOnError: false, animated,
+        failOn: 'none', animated,
         // An animated read loads every frame, so it is measured against the
         // budget written for that: the still one describes a single frame's
         // memory and rejects perfectly ordinary animations when summed.

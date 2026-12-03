@@ -51,7 +51,7 @@ export const MAX_INPUT_PIXELS = (() => {
  * number to the frames of an animation summed together does not measure the same
  * thing. libvips streams an animated pipeline frame by frame instead of holding
  * the whole strip, so cost stays flat as frames are added. Measured on this
- * build (sharp 0.33.5 / libvips 8.15.3), resizing to a feed thumbnail:
+ * build of the time (sharp 0.33.5 / libvips 8.15.3), resizing to a feed thumbnail:
  *
  *   1.9 MP,  22 frames -> 70MB peak RSS, 0.3s
  *   46 MP,   69 frames -> 82MB peak RSS, 0.8s

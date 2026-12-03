@@ -59,7 +59,7 @@ const options: ProxyOptions = { mode: ScalingMode.Fit, format: OutputFormat.Matc
 // The same steps the proxy takes: read metadata, resize, encode.
 async function render(input: Buffer) {
     const metadata = await Sharp(input).metadata()
-    const image = Sharp(input, { failOnError: false })
+    const image = Sharp(input, { failOn: 'none' })
     applyProxyResize(image, metadata, options)
     return image.raw().toBuffer({ resolveWithObject: true })
 }

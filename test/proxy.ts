@@ -242,7 +242,7 @@ describe('proxy', function() {
             // A 100x80 lossy WebP with everything after its VP8 frame header XORed:
             // the header parses, so metadata succeeds and the request stays on the
             // Sharp pipeline as a single-page image, but libwebp cannot decode the
-            // pixels even with failOnError off, so the render fails and the original
+            // pixels even with failOn none, so the render fails and the original
             // bytes are handed through. A corrupt PNG no longer does this: libvips 8.18
             // loads PNG through libpng, which renders damaged data leniently where
             // libspng refused it. No blur: a failed blur render answers a transparent

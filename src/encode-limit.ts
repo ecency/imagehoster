@@ -220,7 +220,7 @@ function release(): void {
  * The signal covers everything up to the moment work STARTS: already aborted at
  * the door, aborted while queued, and aborted in the hand-off. It does not, and
  * cannot, abandon an encode already running. Measured on the sharp/libvips this
- * repo pins (0.33.5 / 8.15.3), calling `.destroy()` on the instance 402ms into a
+ * repo pinned then (0.33.5 / 8.15.3), calling `.destroy()` on the instance 402ms into a
  * 7.0s encode changed nothing: the promise RESOLVED with the full buffer at
  * 6,987ms, having burnt 7.1s of CPU. There is no cancellation to propagate, so
  * do not add an abort listener here expecting one.

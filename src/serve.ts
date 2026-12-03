@@ -5,8 +5,9 @@ import {KoaContext, uploadStore} from './common'
 import {APIError} from './error'
 import {budgetSignal, DEFAULT_AVATAR_HASH, MAX_INPUT_PIXELS, SERVE_READ_TIMEOUT_MS, SERVICE_BASE_URL} from './constants'
 import Sharp from 'sharp'
+import type {Metadata} from 'sharp'
 
-function detectMimeType(metadata: Sharp.Metadata): string {
+function detectMimeType(metadata: Metadata): string {
     switch (metadata.format) {
         case 'jpeg':
             return 'image/jpeg'
@@ -19,9 +20,9 @@ function detectMimeType(metadata: Sharp.Metadata): string {
         case 'svg':
             return 'image/svg+xml'
         case 'heif':
-            return 'image/heif'
-        case 'avif':
-            return 'image/avif'
+            // libvips reads AVIF through its HEIF loader, so an AVIF reports
+            // format 'heif' too; the AV1 compression is what makes it AVIF.
+            return metadata.compression === 'av1' ? 'image/avif' : 'image/heif'
         default:
             return 'application/octet-stream'
     }
