@@ -23,10 +23,12 @@ make                     # Same as make lib
 ### Testing and Quality
 ```bash
 make test                # Run unit tests (optionally: make test grep='pattern')
-make ci-test             # Run full CI test suite (audit, lint, coverage)
+make ci-test             # Run full CI test suite (audit gate, lint, coverage)
 make coverage            # Run tests with HTML coverage report in reports/coverage
-make lint                # Auto-fix linting issues with tslint
+make lint                # Auto-fix linting issues with eslint
 ```
+
+The audit step is `scripts/audit-gate.js`. It fails on any high or critical advisory, dev dependencies included, unless `scripts/audit-allowlist.json` lists its GHSA id for that package and the top-level dependency it comes through, with the reason. Moderate and low advisories are counted but do not fail, and a listed id that is no longer reported is printed for removal. The list holds sharp's advisories about its bundled libvips/libheif/librsvg (the image compiles sharp against its own build; clearing them needs a sharp major bump and a corpus A/B) and tar under node-gyp (build time only; tar 8 breaks node-gyp's header install).
 
 ### Running Single Test
 ```bash
@@ -245,7 +247,7 @@ Note: `--exit` flag kept on Mocha as a safety net against any hanging sockets. A
 - TypeScript 5.7 with `noImplicitAny: false`
 - Compiled output in `lib/`, version.js auto-generated with git hash + timestamp
 - Redis v4 in native mode (no legacyMode), fail-closed on disconnect
-- ESM-only packages: `file-type` is pinned EXACTLY to 21.3.4 (the GHSA-5v7r-6r5c-r473 fix). It is ESM-only and is loaded through `require()` of ESM, which is on by default only in Node ^20.19 and >= 22.12 (production runs 24), and which breaks if a release adds top-level await, so bump it deliberately; types come from `src/types/file-type`. `multihashes` and `stream-head` stay on CJS-compatible versions
+- ESM-only packages: `file-type` is pinned EXACTLY to 21.3.4 (the GHSA-5v7r-6r5c-r473 fix). It is ESM-only and is loaded through `require()` of ESM, which is on by default from Node 22.12 (the `engines` floor; production runs 24), and which breaks if a release adds top-level await, so bump it deliberately; types come from `src/types/file-type`. `multihashes` and `stream-head` stay on CJS-compatible versions
 
 ### Variant-walk guard
 `src/variant-guard.ts`, called in `proxyHandler` after the stored-variant lookup misses, so a stored variant is never counted or limited.

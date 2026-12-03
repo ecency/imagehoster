@@ -490,7 +490,7 @@ make test grep="upload"
 # Run with coverage
 make coverage
 
-# CI test suite (audit + lint + coverage)
+# CI test suite (audit gate + lint + coverage)
 make ci-test
 ```
 
