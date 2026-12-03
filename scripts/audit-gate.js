@@ -16,6 +16,12 @@ const GATING = new Set(['high', 'critical'])
 
 const allowlist = require(path.join(__dirname, 'audit-allowlist.json')).allow
 
+const unexplained = allowlist.filter((entry) => typeof entry.reason !== 'string' || !entry.reason.trim())
+if (unexplained.length > 0) {
+    console.error(`audit gate: allowlist entries without a reason: ${ unexplained.map((e) => e.module).join(', ') }`)
+    process.exit(1)
+}
+
 function isAllowed(advisory, via) {
     return allowlist.some((entry) =>
         entry.module === advisory.module_name
@@ -31,6 +37,7 @@ if (audit.error) {
 
 const blocking = new Map()
 const allowed = new Set()
+const reported = new Set()
 const counts = {}
 let summary
 
@@ -48,6 +55,7 @@ for (const line of audit.stdout.split('\n')) {
     const {advisory, resolution} = record.data
     const via = resolution.path.split('>')[0]
     counts[advisory.severity] = (counts[advisory.severity] || 0) + 1
+    reported.add(advisory.github_advisory_id)
     if (!GATING.has(advisory.severity)) continue
 
     if (isAllowed(advisory, via)) {
@@ -66,7 +74,18 @@ if (!summary) {
     process.exit(1)
 }
 
-const stale = allowlist.flatMap((entry) => entry.ids.filter((id) => !allowed.has(id)))
+// The summary is counted separately from the advisory records. If it reports
+// more high or critical findings than records were read, some went unchecked.
+for (const severity of GATING) {
+    const summaryCount = (summary.vulnerabilities && summary.vulnerabilities[severity]) || 0
+    if (summaryCount !== (counts[severity] || 0)) {
+        console.error(`audit gate: summary reports ${ summaryCount } ${ severity }, `
+            + `but ${ counts[severity] || 0 } advisory records were read`)
+        process.exit(1)
+    }
+}
+
+const stale = allowlist.flatMap((entry) => entry.ids.filter((id) => !reported.has(id)))
 
 console.log(`audit gate: ${ JSON.stringify(counts) } over ${ summary.totalDependencies } packages, `
     + `${ allowed.size } high advisories allowlisted`)

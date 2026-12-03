@@ -39,8 +39,8 @@ ci-test: node_modules reports
 		--report-dir reports/coverage \
 		mocha --require ts-node/register \
 		--timeout 30000 \
-		--reporter $$([ -n "$$CI" ] && echo "mocha-junit-reporter" || echo "tap") \
-		--reporter-options mochaFile=./reports/unit-tests/junit.xml \
+		--reporter $$([ -n "$$CI" ] && echo "xunit" || echo "tap") \
+		--reporter-options output=./reports/unit-tests/junit.xml \
 		--exit test/*.ts
 
 .PHONY: lint

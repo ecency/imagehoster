@@ -13,7 +13,7 @@
     {
       "module": "tar",
       "via": "node-gyp",
-      "reason": "Build-time only: node-gyp uses tar to unpack the Node headers it downloads to compile the sharp binding, never an untrusted archive. tar 8 fixes these but breaks node-gyp (\"extract needs input or file\"), and no node-gyp release takes tar 8 yet.",
+      "reason": "Never run by the service: node-gyp uses tar at image build time to unpack the Node headers it downloads to compile the sharp binding, never an untrusted archive. tar 8 fixes these but breaks node-gyp (\"extract needs input or file\"), and no node-gyp release takes tar 8 yet.",
       "ids": [
         "GHSA-25mm-r35j-6hgm",
         "GHSA-3wwj-8j6r-q339",
