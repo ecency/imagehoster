@@ -25,9 +25,10 @@ describe('sharp concurrency', function() {
     // signal to leave its default at one thread per core, where it used to clamp
     // to 1 on glibc. The service pins it itself so a worker never runs more.
     it('sharp alone no longer clamps under MALLOC_ARENA_MAX, so the service must', function() {
-        const cores = require('os').availableParallelism()
-        if (cores < 2) { this.skip() }
-        assert.equal(concurrencyIn("console.log(require('sharp').concurrency()); process.exit(0)"), cores)
+        // libvips counts cores itself (a container CPU quota does not lower it),
+        // so only "more than one" is asserted, not the exact count.
+        if (require('os').availableParallelism() < 2) { this.skip() }
+        assert.ok(concurrencyIn("console.log(require('sharp').concurrency()); process.exit(0)") > 1)
     })
 
     it('stays at 1 per worker with MALLOC_ARENA_MAX set', function() {
