@@ -113,7 +113,18 @@ export class ShardedFsStore {
         const dir = path.dirname(sPath)
         await fs.promises.mkdir(dir, { recursive: true })
         this.ensuredDirs.add(dir)
-        await fs.promises.writeFile(sPath, data)
+        // Written beside the key and renamed over it: rename is atomic, so a read
+        // already open keeps the old blob and a new one gets the whole new blob.
+        // writeFile in place empties the file first, and a concurrent hit could
+        // serve (and a CDN keep for a year) an empty or half-written image.
+        const tmp = `${ sPath }.${ process.pid }.${ Date.now() }.${ Math.random().toString(36).slice(2) }.tmp`
+        try {
+            await fs.promises.writeFile(tmp, data)
+            await fs.promises.rename(tmp, sPath)
+        } catch (err) {
+            await fs.promises.unlink(tmp).catch(() => undefined)
+            throw err
+        }
     }
 
     /** Reports the size as a third argument: the validator of a stored variant includes it. */

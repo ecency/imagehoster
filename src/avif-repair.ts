@@ -46,6 +46,8 @@ export async function mainProfileVariant(
             if (s && s.destroy) { s.destroy() }
         }
     }
+    // before the read: a client that leaves during it must still cancel the encode
+    const clientGone = clientGoneSignal(ctx)
     let stored: Buffer
     try {
         stored = await readStream(variant.stream, storeSignal())
@@ -59,7 +61,7 @@ export async function mainProfileVariant(
     try {
         const converted = await runEncode(
             () => Sharp(stored, {limitInputPixels: MAX_INPUT_PIXELS}).avif(AVIF_OPTIONS).toBuffer(),
-            target, clientGoneSignal(ctx), {shedWhenBusy: true})
+            target, clientGone, {shedWhenBusy: true})
         if (!isHighProfileAvif(converted)) {
             bytes = converted
             ctx.tag({repaired_variant: 'avif_high_profile'})
