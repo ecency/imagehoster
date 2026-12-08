@@ -7,6 +7,7 @@ import * as multihash from 'multihashes'
 import Sharp from 'sharp'
 import type {Metadata} from 'sharp'
 import {URL} from 'url'
+import {mainProfileVariant} from './avif-repair'
 import {isArchiveStore, KoaContext, proxyStore, retentionStore, uploadStore} from './common'
 import {
     AVIF_OPTIONS,
@@ -44,7 +45,6 @@ import {
     getSharpMetadataWithRetry,
     hasValidInvalidateKey,
     isBlacklistedUrl,
-    isHighProfileAvif,
     mimeMagic,
     needsMatchFallback,
     NeedleResponse,
@@ -537,6 +537,14 @@ async function handleProxy(ctx: KoaContext) {
                 : 'cached variant read failed, treating as a miss')
         }
     }
+    // A High profile (4:4:4) AVIF stored before AVIF_OPTIONS is converted from its
+    // own bytes and written back; see avif-repair.ts
+    let variantSize = variantStat.size
+    if (cachedVariant) {
+        const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, options, storeSignal, cachedInput)
+        cachedVariant = main && main.variant
+        if (main && main.size >= 0) { variantSize = main.size }
+    }
     if (cachedVariant) {
         ctx.tag({store: 'resized'})
         ctx.log.debug('streaming %s from store', imageKey)
@@ -559,21 +567,14 @@ async function handleProxy(ctx: KoaContext) {
             ctx.res.end()
         })
         const mimeType = await mimeMagic(head)
-        const highProfile = !isPoisonedVariant(mimeType) && isHighProfileAvif(head)
-        if (isPoisonedVariant(mimeType) || highProfile) {
+        if (isPoisonedVariant(mimeType)) {
             // The service never renders to HEIF, so a stored HEIF under a variant
             // key is a raw container written back when a multi-image HEIC was
             // mistaken for an animation (#43): unresized, and for most clients
             // undisplayable. Drop it and take the miss path, which re-renders from
             // the original or refetches; the repaired variant is stored on the way.
-            // A stored 4:4:4 (High profile) AVIF, written before AVIF_OPTIONS, is
-            // repaired the same way: many Android phones cannot decode it.
-            ctx.tag({repaired_variant: highProfile ? 'avif_high_profile' : true})
-            if (highProfile) {
-                ctx.log.info({ imageKey }, 'stored variant is a High profile AVIF, discarding and re-rendering')
-            } else {
-                ctx.log.warn({ imageKey, mimeType }, 'stored variant is a raw HEIF container, discarding and re-rendering')
-            }
+            ctx.tag({repaired_variant: true})
+            ctx.log.warn({ imageKey, mimeType }, 'stored variant is a raw HEIF container, discarding and re-rendering')
             abandonHit()
             try { await storeRemove(proxyStore, imageKey) } catch (_e) { /* best effort */ }
         } else {
@@ -589,7 +590,7 @@ async function handleProxy(ctx: KoaContext) {
         // braces.
         // The validator names the stored bytes, so a client holding a copy the
         // repair replaced presents a different one and is not told to keep it
-        ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantStat.size))
+        ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantSize))
         if (ctx.fresh && !shouldBypassCache && !substitution) {
             abandonHit()
             ctx.status = 304
@@ -622,7 +623,7 @@ async function handleProxy(ctx: KoaContext) {
         ctx.set('Content-Type', servedType)
         ctx.set('Vary', 'Accept')
         ctx.set('Cache-Control', cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
-        ctx.set('ETag', etagFor(served, imageKey, head, variantStat.size))
+        ctx.set('ETag', etagFor(served, imageKey, head, variantSize))
         ctx.body = served.bytes
         return
         } // end healthy cached variant

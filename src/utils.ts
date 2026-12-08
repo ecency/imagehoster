@@ -14,7 +14,7 @@ import type {Metadata, Sharp as SharpImage} from 'sharp'
 import { URL } from 'url'
 
 import { domainBlacklist, imageBlacklist } from './blacklist'
-import { INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_INPUT_PIXELS } from './constants'
+import { AVIF_OPTIONS, INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_INPUT_PIXELS } from './constants'
 import { APIError } from './error'
 import {fetchImageWithFallbacks} from './fetch-image'
 import { logger } from './logger'
@@ -848,6 +848,9 @@ export function applyMatchFallbackFormat(
     hasAlpha?: boolean
 ): string {
     if (!needsMatchFallback(contentType, acceptHeader)) {
+        // A kept AVIF is still re-encoded, and sharp would write it 4:4:4 (the AV1
+        // High profile) by default
+        if (contentType.toLowerCase() === 'image/avif') { image.avif(AVIF_OPTIONS) }
         return contentType
     }
 

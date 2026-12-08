@@ -35,7 +35,18 @@ describe('avif chroma', function() {
     let port: number
     let imagePort: number
     const server = http.createServer(app.callback())
-    const imageServer = http.createServer((_req, res) => {
+    // a Main profile AVIF source, the kind an AVIF-taking client's format=match render starts from
+    let avifSource: Buffer
+    before(async function() {
+        this.timeout(15000)
+        avifSource = await sharp(path.resolve(__dirname, 'test.jpg')).resize(400).avif({chromaSubsampling: '4:2:0'}).toBuffer()
+    })
+    const imageServer = http.createServer((req, res) => {
+        if ((req.url || '').endsWith('.avif')) {
+            res.writeHead(200, {'content-type': 'image/avif'})
+            res.end(avifSource)
+            return
+        }
         fs.createReadStream(path.resolve(__dirname, 'test.jpg')).pipe(res)
     })
 
@@ -96,6 +107,144 @@ describe('avif chroma', function() {
             assert.equal(av1Profile(res.body), 0, 'the stored High profile copy must not be served')
             assert.equal(av1Profile(await readStream(proxyStore.createReadStream(key))), 0, 'and the store now holds the Main profile render')
         } finally {
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('repairs a stored 4:4:4 variant from its own bytes when the original cannot be fetched', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        // nothing at this source: the stored variant is the only copy of the image
+        const source = `http://review.invalid/only-stored-${ Date.now() }.jpg`
+        const key = proxyKey(source, 90)
+        const stale = await fullChroma()
+        await storeWrite(proxyStore, key, stale)
+        try {
+            const res = await needle('get', `http://localhost:${ port }/p/${ base58Enc(source) }?width=90&mode=fit`, null, {headers: AVIF_ACCEPT})
+            assert.equal(res.statusCode, 200)
+            assert.equal(av1Profile(res.body), 0, 'served in the Main profile')
+            const want = await sharp(stale).metadata()
+            const got = await sharp(res.body).metadata()
+            assert.deepEqual([got.width, got.height], [want.width, want.height], 'the stored image itself, not the default placeholder')
+            assert.equal(res.headers['cache-control'], 'public,max-age=31536000,immutable')
+            assert.equal(av1Profile(await readStream(proxyStore.createReadStream(key))), 0, 'and stored in place')
+        } finally {
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('serves and keeps a stored 4:4:4 variant when the encoder is busy, instead of a 503', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const source = `http://localhost:${ imagePort }/busy-${ Date.now() }.jpg`
+        const key = proxyKey(source, 90)
+        const stale = await fullChroma()
+        await storeWrite(proxyStore, key, stale)
+        const gate = require('./../src/encode-limit')
+        const realRunEncode = gate.runEncode
+        try {
+            gate.runEncode = async () => { const e: any = new Error('busy'); e.name = gate.ENCODE_SHED; throw e }
+            const res = await needle('get', `http://localhost:${ port }/p/${ base58Enc(source) }?width=90&mode=fit`, null, {headers: AVIF_ACCEPT})
+            assert.equal(res.statusCode, 200, 'a busy encoder must not turn a stored hit into a 503')
+            assert.ok(Buffer.from(res.body).equals(stale), 'the stored bytes are served as before')
+            assert.ok((await readStream(proxyStore.createReadStream(key))).equals(stale), 'and kept for a later repair')
+        } finally {
+            gate.runEncode = realRunEncode
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('keeps an AVIF source in the Main profile when a match render stays AVIF', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const source = `http://localhost:${ imagePort }/match-${ Date.now() }.avif`
+        const res = await needle('get', `http://localhost:${ port }/p/${ base58Enc(source) }?width=110&mode=fit&format=match`, null, {headers: {accept: '*/*'}})
+        try {
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], 'image/avif', 'a client naming no image type keeps the AVIF source format')
+            assert.equal(av1Profile(res.body), 0, 'sharp re-encodes a kept AVIF with its 4:4:4 default unless told otherwise')
+        } finally {
+            const key = getImageKey('U' + multihash.toB58String(multihash.encode(createHash('sha1').update(source).digest(), 'sha1')),
+                {width: 110, mode: ScalingMode.Fit, format: OutputFormat.Match} as any)
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('keeps an AVIF avatar source in the Main profile on a match render', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const profile = mockProfiles.healthy.metadata.profile
+        const before = profile.profile_image
+        profile.profile_image = `http://localhost:${ imagePort }/avatar-${ Date.now() }.avif`
+        const key = getImageKey(getUrlHashKey(profile.profile_image), {width: 96, height: 96, mode: ScalingMode.Cover, format: OutputFormat.Match} as any)
+        try {
+            const res = await needle('get', `http://localhost:${ port }/u/healthy/avatar/96`, null, {headers: {accept: '*/*'}})
+            assert.equal(res.statusCode, 200)
+            assert.equal(res.headers['content-type'], 'image/avif')
+            assert.equal(av1Profile(res.body), 0)
+        } finally {
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+            profile.profile_image = before
+        }
+    })
+
+    it('closes the stored stream of an avatar it repairs', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const key = getImageKey(getUrlHashKey(mockProfiles.healthy.metadata.profile.profile_image),
+            {width: 112, height: 112, mode: ScalingMode.Cover, format: OutputFormat.AVIF} as any)
+        // longer than the 16 KB head, so the store stream is still open when the head is read
+        const large = await sharp({create: {width: 700, height: 700, channels: 3, background: '#808080', noise: {type: 'gaussian', mean: 128, sigma: 60}}})
+            .avif({chromaSubsampling: '4:4:4', quality: 90}).toBuffer()
+        assert(large.length > 256 * 1024, 'fixture must outlast the head read and its buffers')
+        await storeWrite(proxyStore, key, large)
+        const realCreate = proxyStore.createReadStream
+        const opened: any[] = []
+        ;(proxyStore as any).createReadStream = function(this: any, ...args: any[]) {
+            const stream = (realCreate as any).apply(this, args)
+            const opts = args[0]
+            if ((typeof opts === 'string' ? opts : opts && opts.key) === key) { opened.push(stream) }
+            return stream
+        }
+        try {
+            const res = await needle('get', `http://localhost:${ port }/u/healthy/avatar/112`, null, {headers: AVIF_ACCEPT})
+            assert.equal(res.statusCode, 200)
+            assert.equal(av1Profile(res.body), 0)
+            assert(opened.length > 0, 'the stored variant was read')
+            assert(opened.every((s) => s.destroyed), 'every stream opened on the discarded variant is closed')
+        } finally {
+            ;(proxyStore as any).createReadStream = realCreate
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('closes the stored stream of an avatar it answers 304 for', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const key = getImageKey(getUrlHashKey(mockProfiles.healthy.metadata.profile.profile_image),
+            {width: 114, height: 114, mode: ScalingMode.Cover, format: OutputFormat.AVIF} as any)
+        // a Main profile variant (served, not repaired), longer than the head read and its buffers
+        const large = await sharp({create: {width: 700, height: 700, channels: 3, background: '#808080', noise: {type: 'gaussian', mean: 128, sigma: 60}}})
+            .avif({chromaSubsampling: '4:2:0', quality: 90}).toBuffer()
+        await storeWrite(proxyStore, key, large)
+        const url = `http://localhost:${ port }/u/healthy/avatar/114`
+        const realCreate = proxyStore.createReadStream
+        const opened: any[] = []
+        try {
+            const first = await needle('get', url, null, {headers: AVIF_ACCEPT})
+            assert.equal(first.statusCode, 200)
+            ;(proxyStore as any).createReadStream = function(this: any, ...args: any[]) {
+                const stream = (realCreate as any).apply(this, args)
+                const opts = args[0]
+                if ((typeof opts === 'string' ? opts : opts && opts.key) === key) { opened.push(stream) }
+                return stream
+            }
+            const again = await needle('get', url, null, {headers: {...AVIF_ACCEPT, 'if-none-match': first.headers.etag as string}})
+            assert.equal(again.statusCode, 304)
+            assert(opened.length > 0, 'the stored variant was opened')
+            assert(opened.every((s) => s.destroyed), 'a 304 closes the store stream it opened')
+        } finally {
+            ;(proxyStore as any).createReadStream = realCreate
             try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
         }
     })

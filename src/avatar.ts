@@ -5,6 +5,7 @@ import config from 'config'
 import {URL} from 'url'
 import {fetchImageWithFallbacks} from './fetch-image'
 import {clientGoneSignal} from './encode-limit'
+import {mainProfileVariant} from './avif-repair'
 import {resizeImageWithOptions} from './image-resizer'
 
 import { getProfile, KoaContext, proxyStore, retentionStore, uploadStore } from './common'
@@ -21,7 +22,6 @@ import {
   getUrlHashKey,
   hasValidInvalidateKey,
   isBlacklistedUrl,
-  isHighProfileAvif,
   mimeMagic,
   OutputFormat,
   purgeCache,
@@ -169,25 +169,28 @@ async function handleAvatar(ctx: KoaContext) {
   // miss and the handler carries on to the original and the fetch (see #44)
   const storeSignal = () => budgetSignal(fetchDeadlineAt, STORE_OP_TIMEOUT_MS)
   let cachedVariant: {head: Buffer, stream: NodeJS.ReadableStream} | undefined
+  // the store's own stream, closed by the AVIF repair once it has read it and on a
+  // 304 (the head reader returns a different stream, and closing that one leaves
+  // this one open)
+  let cachedInput: NodeJS.ReadableStream | undefined
   const variantStat = shouldBypassCache ? {exists: false}
     : await storeStatBounded(proxyStore, imageKey, storeSignal(), ctx.log, 'variant')
   if (variantStat.exists) {
     const headSignal = storeSignal()
+    cachedInput = proxyStore.createReadStream({ key: imageKey, signal: headSignal } as any)
     try {
-      cachedVariant = await streamHeadBounded(
-        proxyStore.createReadStream({ key: imageKey, signal: headSignal } as any), 16384, headSignal)
+      cachedVariant = await streamHeadBounded(cachedInput, 16384, headSignal)
     } catch (err) {
       ctx.log.warn({ err: (err as Error).message, imageKey }, 'cached variant read failed or timed out, treating as a miss')
     }
   }
-  // A stored 4:4:4 (High profile) AVIF, written before AVIF_OPTIONS, is not
-  // served: many Android phones cannot decode it. The miss path renders the
-  // variant again and stores it over this one.
-  if (cachedVariant && isHighProfileAvif(cachedVariant.head)) {
-    ctx.tag({ repaired_variant: 'avif_high_profile' })
-    const stale = cachedVariant.stream as NodeJS.ReadableStream & { destroy?: () => void }
-    if (stale.destroy) { stale.destroy() }
-    cachedVariant = undefined
+  // A High profile (4:4:4) AVIF stored before AVIF_OPTIONS is converted from its
+  // own bytes and written back; see avif-repair.ts
+  let variantSize = variantStat.size
+  if (cachedVariant) {
+    const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, options, storeSignal, cachedInput)
+    cachedVariant = main && main.variant
+    if (main && main.size >= 0) { variantSize = main.size }
   }
   if (cachedVariant) {
     ctx.tag({ store: 'resized' })
@@ -198,13 +201,15 @@ async function handleAvatar(ctx: KoaContext) {
     const served: ServedImage<NodeJS.ReadableStream> = isProfileFallback
       ? fallbackImage(stream, 'profile lookup fell back, default substituted')
       : realImage(stream)
-    ctx.set('ETag', etagFor(served, imageKey, head, variantStat.size))
+    ctx.set('ETag', etagFor(served, imageKey, head, variantSize))
     // never take the freshness shortcut for a fallback response: the substituted
     // default changes the ETag, but Last-Modified still carries the profile's
     // timestamp, so an If-Modified-Since-only revalidation would answer 304 and let
     // the client keep its cached (possibly blocked) bytes
     if (ctx.fresh && !shouldBypassCache && !isProfileFallback) {
-      if ((stream as any).destroy) { (stream as any).destroy() }
+      for (const open of [stream, cachedInput] as any[]) {
+        if (open && open.destroy) { open.destroy() }
+      }
       ctx.status = 304
       return
     }
