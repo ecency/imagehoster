@@ -5,7 +5,7 @@ import config from 'config'
 import {URL} from 'url'
 import {fetchImageWithFallbacks} from './fetch-image'
 import {clientGoneSignal} from './encode-limit'
-import {mainProfileVariant} from './avif-repair'
+import {DEFERRED_CACHE_CONTROL, mainProfileVariant} from './avif-repair'
 import {resizeImageWithOptions} from './image-resizer'
 
 import { getProfile, KoaContext, proxyStore, retentionStore, uploadStore } from './common'
@@ -187,10 +187,13 @@ async function handleAvatar(ctx: KoaContext) {
   // A High profile (4:4:4) AVIF stored before AVIF_OPTIONS is converted from its
   // own bytes and written back; see avif-repair.ts
   let variantSize = variantStat.size
+  let repairDeferred = false
   if (cachedVariant) {
-    const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, options, storeSignal, cachedInput)
+    const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, storeSignal, cachedInput,
+      { storedSize: variantStat.size })
     cachedVariant = main && main.variant
     if (main && main.size >= 0) { variantSize = main.size }
+    repairDeferred = !!main && main.deferred
   }
   if (cachedVariant) {
     ctx.tag({ store: 'resized' })
@@ -206,7 +209,7 @@ async function handleAvatar(ctx: KoaContext) {
     // default changes the ETag, but Last-Modified still carries the profile's
     // timestamp, so an If-Modified-Since-only revalidation would answer 304 and let
     // the client keep its cached (possibly blocked) bytes
-    if (ctx.fresh && !shouldBypassCache && !isProfileFallback) {
+    if (ctx.fresh && !shouldBypassCache && !isProfileFallback && !repairDeferred) {
       for (const open of [stream, cachedInput] as any[]) {
         if (open && open.destroy) { open.destroy() }
       }
@@ -215,7 +218,8 @@ async function handleAvatar(ctx: KoaContext) {
     }
     ctx.set('Content-Type', await mimeMagic(head))
     ctx.set('Vary', 'Accept')
-    ctx.set('Cache-Control', cacheControlFor(served, REAL_CACHE_CONTROL))
+    // a High profile AVIF served as stored stays out of Varnish and the CDN
+    ctx.set('Cache-Control', repairDeferred ? DEFERRED_CACHE_CONTROL : cacheControlFor(served, REAL_CACHE_CONTROL))
     ctx.body = stream
     return
   }

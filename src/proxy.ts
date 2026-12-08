@@ -7,7 +7,7 @@ import * as multihash from 'multihashes'
 import Sharp from 'sharp'
 import type {Metadata} from 'sharp'
 import {URL} from 'url'
-import {mainProfileVariant} from './avif-repair'
+import {DEFERRED_CACHE_CONTROL, mainProfileVariant} from './avif-repair'
 import {isArchiveStore, KoaContext, proxyStore, retentionStore, uploadStore} from './common'
 import {
     AVIF_OPTIONS,
@@ -538,12 +538,18 @@ async function handleProxy(ctx: KoaContext) {
         }
     }
     // A High profile (4:4:4) AVIF stored before AVIF_OPTIONS is converted from its
-    // own bytes and written back; see avif-repair.ts
+    // own bytes and written back; see avif-repair.ts. Not for a match hit this
+    // client cannot take as AVIF: the match fallback below converts the stored
+    // bytes to a format it can, and an AVIF repair first would be wasted. A legacy
+    // request is served the conversion but never stores it.
     let variantSize = variantStat.size
-    if (cachedVariant) {
-        const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, options, storeSignal, cachedInput)
+    let repairDeferred = false
+    if (cachedVariant && !(options.format === OutputFormat.Match && needsMatchFallback('image/avif', acceptHeader))) {
+        const main = await mainProfileVariant(ctx, proxyStore, imageKey, cachedVariant, storeSignal, cachedInput,
+            {storedSize: variantStat.size, persist: !isLegacy})
         cachedVariant = main && main.variant
         if (main && main.size >= 0) { variantSize = main.size }
+        repairDeferred = !!main && main.deferred
     }
     if (cachedVariant) {
         ctx.tag({store: 'resized'})
@@ -591,7 +597,9 @@ async function handleProxy(ctx: KoaContext) {
         // The validator names the stored bytes, so a client holding a copy the
         // repair replaced presents a different one and is not told to keep it
         ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantSize))
-        if (ctx.fresh && !shouldBypassCache && !substitution) {
+        // a put-off repair is never confirmed: the client's copy may be the High
+        // profile bytes a later request replaces
+        if (ctx.fresh && !shouldBypassCache && !substitution && !repairDeferred) {
             abandonHit()
             ctx.status = 304
             return
@@ -622,7 +630,9 @@ async function handleProxy(ctx: KoaContext) {
         }
         ctx.set('Content-Type', servedType)
         ctx.set('Vary', 'Accept')
-        ctx.set('Cache-Control', cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
+        // A High profile AVIF served as stored stays out of every cache: an edge
+        // refill (after a purge, or a first hit) would keep it a year
+        ctx.set('Cache-Control', repairDeferred ? DEFERRED_CACHE_CONTROL : cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
         ctx.set('ETag', etagFor(served, imageKey, head, variantSize))
         ctx.body = served.bytes
         return

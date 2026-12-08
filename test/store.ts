@@ -98,4 +98,46 @@ describe('sharded fs store', function() {
             fs.rmSync(root, {recursive: true, force: true})
         }
     })
+
+    it('replaces a blob only while it still holds the expected bytes', async function() {
+        const root = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'sharded-'))
+        const store = new ShardedFsStore(root)
+        const key = 'Ucas_Fit_AVIF_90'
+        const read = async () => readStream(store.createReadStream(key))
+        try {
+            await store.putBuffer(key, Buffer.from('old'))
+            assert.equal(await store.replaceIfUnchanged(key, Buffer.from('other'), Buffer.from('repair')), false)
+            assert.equal((await read()).toString(), 'old', 'a key holding anything else is left alone')
+            assert.equal(await store.replaceIfUnchanged(key, Buffer.from('old'), Buffer.from('repair')), true)
+            assert.equal((await read()).toString(), 'repair')
+            await new Promise<void>((resolve, reject) => store.remove(key, (err: any) => (err ? reject(err) : resolve())))
+            assert.equal(await store.replaceIfUnchanged(key, Buffer.from('repair'), Buffer.from('again')), false)
+            const exists = await new Promise<boolean>((resolve) => store.exists(key, (_e: any, ok: boolean) => resolve(ok)))
+            assert.equal(exists, false, 'a removed key is not brought back')
+            assert.deepEqual(fs.readdirSync(store.tmpDir), [], 'no temporary file is left behind')
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    })
+
+    it('writes temporary files outside the shards and sweeps stale ones at start', async function() {
+        const root = fs.mkdtempSync(pathMod.join(os.tmpdir(), 'sharded-'))
+        try {
+            const first = new ShardedFsStore(root)
+            await first.putBuffer('Utmpdir_Fit_AVIF_90', Buffer.from('x'))
+            assert.equal(pathMod.dirname(first.tmpDir), root)
+            // left by a worker killed mid-write: one old, one still being written
+            const stale = pathMod.join(first.tmpDir, 'Ustale.1.1.a.tmp')
+            const live = pathMod.join(first.tmpDir, 'Ulive.1.1.b.tmp')
+            fs.writeFileSync(stale, 'partial')
+            fs.writeFileSync(live, 'partial')
+            const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+            fs.utimesSync(stale, old, old)
+            assert.equal(await first.sweepTmp(), 1)
+            assert.equal(fs.existsSync(stale), false, 'a stale temp file is removed')
+            assert.equal(fs.existsSync(live), true, 'one that may still be written is kept')
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true})
+        }
+    })
 })

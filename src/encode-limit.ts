@@ -149,6 +149,11 @@ export function isEncodeAborted(err: any): boolean {
     return !!err && err.name === ENCODE_ABORTED
 }
 
+/** The error for a client that went away; the error middleware answers it 499. */
+export function clientGoneError(): Error {
+    return abortedError()
+}
+
 function abortedError(): Error {
     const err = new Error('encode abandoned: client disconnected while queued')
     err.name = ENCODE_ABORTED
