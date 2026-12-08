@@ -7,12 +7,19 @@
 # client to warm a URL would fix its format for everyone: a large PNG for AVIF
 # browsers, or AVIF for clients that cannot decode it.
 #
-# What: three rewrites in the http_request_transform phase. They run before the
+# What: rewrites in the http_request_transform phase. They run before the
 # cache, so the rewritten query is the cache key. Each appends a tag the origin
 # ignores (test/proxy-formats.ts pins that):
-#   &_acc=avif   Accept names image/avif
-#   &_acc=webp   Accept names image/webp but not image/avif
-#   &_acc=0      everything else
+#   &_acc=avif420  Accept names image/avif
+#   &_acc=webp     Accept names image/webp but not image/avif
+#   &_acc=0        everything else
+#   &_acc=avif420  also on explicit format=avif /p/ requests (not negotiated)
+# The AVIF tag names the AVIF encoding (AVIF_CACHE_KEY_TAG in src/utils.ts):
+# `avif420` is 4:2:0, the AV1 Main profile. It replaced `avif`, whose edge copies
+# are 4:4:4 (High profile, blank on many Android phones), so changing it moved
+# every AVIF request to a fresh key without a purge. Bump it again, in src/utils.ts
+# and here, whenever the AVIF the origin writes changes. Deploy the origin first:
+# it accepts the earlier tag too (PREVIOUS_AVIF_CACHE_KEY_TAGS).
 # Skipped for explicit formats, for HTML-escaped `amp;` queries (the origin 301s
 # those to the clean URL, which is then tagged) and for queries already tagged.
 #
@@ -23,7 +30,7 @@
 # Requires CF_API_TOKEN (zone Transform Rules edit) and CF_ZONE_ID.
 #   scripts/cloudflare-accept-buckets.sh apply      back up the phase, write the rules, verify
 #   scripts/cloudflare-accept-buckets.sh verify     CDN checks only, no writes
-#   scripts/cloudflare-accept-buckets.sh rollback   remove the three rules
+#   scripts/cloudflare-accept-buckets.sh rollback   remove these rules
 set -euo pipefail
 MODE=${1:-}
 # Hostnames the rules apply to (space separated); verify uses the first
@@ -108,7 +115,9 @@ purge() {
     for pair in "${pairs[@]}"; do [ -z "$pair" ] || [ "${pair%%=*}" = _acc ] || kept="${kept:+$kept&}$pair"; done
     for h in $HOSTS; do
       files+=("https://$h$path${kept:+?$kept}")
-      for g in avif webp 0; do
+      # an explicit format=avif URL is keyed on the AVIF encoding's tag only
+      if [[ "$path" == /p/* && "&$kept&" == *"&format=avif&"* ]]; then files+=("https://$h$path?$kept&_acc=avif420"); continue; fi
+      for g in avif420 webp 0; do
         if [ -n "$kept" ]; then files+=("https://$h$path?$kept&_acc=$g"); else files+=("https://$h$path?&_acc=$g"); fi
       done
     done
@@ -160,7 +169,7 @@ else
   MINE=$(jq -n --arg b "$BASE" --arg a "$AVIF" --arg w "$WEBP" --arg m "$MENTIONS" --arg t "$TAG" '[
     {action:"rewrite", enabled:true, description:($t+" Accept bucket avif for /p/ format=match + /u/"),
      expression:("(" + $b + ") and (" + $a + ")"),
-     action_parameters:{uri:{query:{expression:"concat(http.request.uri.query, \"&_acc=avif\")"}}}},
+     action_parameters:{uri:{query:{expression:"concat(http.request.uri.query, \"&_acc=avif420\")"}}}},
     {action:"rewrite", enabled:true, description:($t+" Accept bucket webp for /p/ format=match + /u/"),
      expression:("(" + $b + ") and not (" + $a + ") and (" + $w + ")"),
      action_parameters:{uri:{query:{expression:"concat(http.request.uri.query, \"&_acc=webp\")"}}}},
@@ -170,6 +179,14 @@ else
     {action:"rewrite", enabled:true, description:($t+" Accept bucket unclassified (never cached) for /p/ format=match + /u/"),
      expression:("(" + $b + ") and not (" + $a + ") and not (" + $w + ") and (" + $m + ")"),
      action_parameters:{uri:{query:{expression:"concat(http.request.uri.query, \"&_acc=x\")"}}}}
+  ]')
+  # Explicit format=avif: one body for every client, so no Accept test; tagged only so
+  # its key changes with the AVIF encoding
+  EXPLICIT_AVIF="(http.host in {$HOSTSET}) and starts_with(http.request.uri.path, \"/p/\") and len(http.request.uri.args[\"format\"]) == 1 and http.request.uri.args[\"format\"][0] == \"avif\" and not http.request.uri.query contains \"amp;\" and not any(starts_with(http.request.uri.args.names[*], \"amp;\")) and not any(http.request.uri.args.names[*] == \"_acc\")"
+  MINE=$(echo "$MINE" | jq --arg e "$EXPLICIT_AVIF" --arg t "$TAG" '. + [
+    {action:"rewrite", enabled:true, description:($t+" AVIF encoding tag for /p/ format=avif"),
+     expression:$e,
+     action_parameters:{uri:{query:{expression:"concat(http.request.uri.query, \"&_acc=avif420\")"}}}}
   ]')
   RULES=$(jq -n --argjson m "$MINE" --argjson o "$OTHERS" '$m + $o')
 fi

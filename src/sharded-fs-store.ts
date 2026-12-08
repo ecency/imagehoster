@@ -42,6 +42,38 @@ function flatPath(root: string, key: string): string {
     return path.join(root, key)
 }
 
+async function sweepTmpDir(tmpDir: string, maxAgeMs: number): Promise<number> {
+    let names: string[]
+    try {
+        names = await fs.promises.readdir(tmpDir)
+    } catch (err: any) {
+        if (err && err.code === 'ENOENT') return 0
+        throw err
+    }
+    const cutoff = Date.now() - maxAgeMs
+    let removed = 0
+    for (const name of names) {
+        const file = path.join(tmpDir, name)
+        try {
+            const stat = await fs.promises.stat(file)
+            if (stat.mtimeMs < cutoff) {
+                await fs.promises.unlink(file)
+                removed++
+            }
+        } catch (_e) { /* taken by its writer or another sweep */ }
+    }
+    return removed
+}
+
+const sweptDirs = new Set<string>()
+let sweepTimer: NodeJS.Timeout | undefined
+
+function sweepLogged(tmpDir: string) {
+    return sweepTmpDir(tmpDir, STALE_TMP_MS).then((n) => {
+        if (n > 0) { logger.info({ removed: n, tmpDir }, 'removed stale temp files from the file store') }
+    }, (err) => logger.warn({ err, tmpDir }, 'file store temp sweep failed'))
+}
+
 export class ShardedFsStore {
     readonly path: string
     readonly tmpDir: string
@@ -50,36 +82,19 @@ export class ShardedFsStore {
     constructor(rootPath: string) {
         this.path = rootPath
         this.tmpDir = path.join(rootPath, TMP_DIR)
-        const sweep = () => this.sweepTmp().then((n) => {
-            if (n > 0) { logger.info({ removed: n }, 'removed stale temp files from the file store') }
-        }, (err) => logger.warn({ err }, 'file store temp sweep failed'))
-        void sweep()
-        // and on, for a file a worker left after this one started
-        setInterval(sweep, STALE_TMP_MS).unref()
+        void sweepLogged(this.tmpDir)
+        // and on, for a file a worker left after this one started: one timer for
+        // every store root, holding paths, never store instances
+        sweptDirs.add(this.tmpDir)
+        if (!sweepTimer) {
+            sweepTimer = setInterval(() => { for (const dir of sweptDirs) { void sweepLogged(dir) } }, STALE_TMP_MS)
+            sweepTimer.unref()
+        }
     }
 
     /** Removes temp files older than [maxAgeMs], left by writes that never finished. */
-    async sweepTmp(maxAgeMs: number = STALE_TMP_MS): Promise<number> {
-        let names: string[]
-        try {
-            names = await fs.promises.readdir(this.tmpDir)
-        } catch (err: any) {
-            if (err && err.code === 'ENOENT') return 0
-            throw err
-        }
-        const cutoff = Date.now() - maxAgeMs
-        let removed = 0
-        for (const name of names) {
-            const file = path.join(this.tmpDir, name)
-            try {
-                const stat = await fs.promises.stat(file)
-                if (stat.mtimeMs < cutoff) {
-                    await fs.promises.unlink(file)
-                    removed++
-                }
-            } catch (_e) { /* taken by its writer or another sweep */ }
-        }
-        return removed
+    sweepTmp(maxAgeMs: number = STALE_TMP_MS): Promise<number> {
+        return sweepTmpDir(this.tmpDir, maxAgeMs)
     }
 
     private async writeTmp(key: string, data: Buffer): Promise<string> {

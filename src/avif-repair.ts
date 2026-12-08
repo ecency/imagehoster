@@ -242,16 +242,18 @@ export async function mainProfileVariant(
             return asStored('failed')
         }
         ctx.tag({repaired_variant: 'avif_high_profile'})
-        // the key changed under the repair (invalidated, re-rendered): this client
-        // still gets a Main profile image, but no cache may keep the old picture
-        let superseded = false
+        // unless the key is confirmed to hold this conversion now (it changed under
+        // the repair, or the write failed or timed out while an invalidation may
+        // have landed), this client still gets a Main profile image, but no cache
+        // may keep it. A legacy request never writes, and is cached as before.
+        let superseded = opts.persist !== false
         if (opts.persist !== false) {
             try {
                 // a budget of its own: the request's may be spent by the encode, and
                 // a write that never lands means every later hit converts it again
                 const replaced = await replaceIfUnchanged(store, key, stored, converted, budgetSignal(undefined, STORE_OP_TIMEOUT_MS))
+                superseded = !replaced
                 if (!replaced) {
-                    superseded = true
                     ctx.tag({repaired_variant: 'avif_high_profile_superseded'})
                     ctx.log.info({imageKey: key}, 'stored variant changed during the AVIF repair, not replaced')
                 }

@@ -113,6 +113,11 @@ describe('avif chroma', function() {
         assert.equal(isHighProfileAvif(high.subarray(0, 20)), false, 'a head cut before av1C reads as false')
         assert.equal(isHighProfileAvif(Buffer.concat([main, Buffer.from([0x61, 0x76, 0x31, 0x43, 0x81, 0x20])])), false,
             'bytes in the image data that spell a High av1C by chance are not read')
+        // a box before meta whose bytes spell mdat must not end the search early
+        const ftypSize = high.readUInt32BE(0)
+        const free = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from('freemdat\0\0\0\0', 'latin1')])
+        assert.equal(isHighProfileAvif(Buffer.concat([high.subarray(0, ftypSize), free, high.subarray(ftypSize)])), true,
+            'the av1C in meta is read whatever comes before it')
         assert.equal(isHighProfileAvif(Buffer.alloc(0)), false)
     })
 
@@ -360,6 +365,7 @@ describe('avif chroma', function() {
         const out = await mainProfileVariant(repairCtx(), stalled, `avif-repair-stalled-${ Date.now() }`, storedVariant(stale, stream), () => undefined)
         assert(Date.now() - started < 3000, 'released at the store budget')
         assert.equal(av1Profile(await readStream(out!.variant.stream)), 0, 'and still served the conversion')
+        assert.equal(out!.deferred, true, 'uncached: an invalidation may have landed while the write hung')
     })
 
     it('does not try again for a while a variant that failed to convert, and serves it uncached', async function() {
