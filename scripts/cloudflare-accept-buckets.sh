@@ -80,14 +80,14 @@ print(s)" "$src?v=$1"; }
   # a client-supplied tag for another group must never be cached (origin answers no-store).
   # On its own cold width: the checks above already warmed $u's groups at the edge.
   local u2="https://$HOST/p/$(tok "$run-b")?format=match&mode=fit&width=$w"
-  check "poison try " "$AV" "$u2&_acc=0" '^200 image/avif .*cc=no-store'
+  check "poison try " "$AV" "$u2&_acc=0" '^200 image/avif .*cc=(no-cache, )?no-store'
   check "old after  " "$OLD" "$u2" '^200 image/(png|jpeg) '
   # a percent-encoded format is still negotiated, so it must be tagged too
   local pc; pc=$(tok "$run-c")
   check "encoded fmt" "$OLD" "https://$HOST/p/$pc?format=%6datch&mode=fit&width=$w" '^200 image/(png|jpeg) '
   check "encoded avif" "$AV" "https://$HOST/p/$pc?format=%6datch&mode=fit&width=$w" '^200 image/avif '
   # a client naming AVIF only with parameters must never get the catch-all JPEG/PNG
-  check "param avif" "image/avif;q=0.5" "https://$HOST/p/$pc?format=match&mode=fit&width=$w" '^200 image/avif .*cc=no-store'
+  check "param avif" "image/avif;q=0.5" "https://$HOST/p/$pc?format=match&mode=fit&width=$w" '^200 image/avif .*cc=(no-cache, )?no-store'
   local loc
   loc=$(curl -s -m 30 -o /dev/null -w '%{http_code} %{redirect_url}' "https://$HOST/p/$p?format=match&amp;mode=fit&amp;width=$w")
   if [[ "$loc" =~ ^301\  && "$loc" != *_acc* ]]; then echo "  ok    amp form   : $loc"; else echo "  FAIL  amp form   : $loc (want a 301 without _acc)"; fails=$((fails+1)); fi
@@ -106,17 +106,20 @@ print(s)" "$src?v=$1"; }
 # whose cached copy is wrong; a /p/ prefix purge would empty the whole image cache.
 purge() {
   : "${CF_API_TOKEN:?set CF_API_TOKEN}" "${CF_ZONE_ID:?set CF_ZONE_ID}"
-  local files=() u path query h pair kept g
+  local files=() u path query h pair kept g formats fmt
   for u in "$@"; do
     u=${u#https://}; u=${u#http://}; u=${u#*/}
     path="/${u%%\?*}"; query=""; [[ "$u" == *\?* ]] && query=${u#*\?}
-    kept=""
+    kept=""; formats=0; fmt=""
     IFS='&' read -ra pairs <<< "$query"
-    for pair in "${pairs[@]}"; do [ -z "$pair" ] || [ "${pair%%=*}" = _acc ] || kept="${kept:+$kept&}$pair"; done
+    for pair in "${pairs[@]}"; do
+      [ -z "$pair" ] || [ "${pair%%=*}" = _acc ] || kept="${kept:+$kept&}$pair"
+      if [ "${pair%%=*}" = format ]; then formats=$((formats+1)); fmt=${pair#*=}; fi
+    done
     for h in $HOSTS; do
       files+=("https://$h$path${kept:+?$kept}")
       # an explicit format=avif URL is keyed on the AVIF encoding's tag only
-      if [[ "$path" == /p/* && "&$kept&" == *"&format=avif&"* ]]; then files+=("https://$h$path?$kept&_acc=avif420"); continue; fi
+      if [[ "$path" == /p/* && $formats = 1 && "$fmt" = avif ]]; then files+=("https://$h$path?$kept&_acc=avif420"); continue; fi
       for g in avif420 webp 0; do
         if [ -n "$kept" ]; then files+=("https://$h$path?$kept&_acc=$g"); else files+=("https://$h$path?&_acc=$g"); fi
       done
