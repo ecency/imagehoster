@@ -49,7 +49,7 @@ describe('cache-key tag guard behind the CDN', function() {
     it('answers no-store for an untagged negotiated request that came through the CDN', async function() {
         for (const path of ['/p/x?format=match', '/p/x?format=%6datch', '/p/x?foo=format=jpeg', '/p/x?format=jpeg&format=match', '/u/a/avatar']) {
             const res = await get(path, {'x-edge-token': 'secret'})
-            assert.equal(res.headers['cache-control'], 'no-store', path)
+            assert.equal(res.headers['cache-control'], 'no-cache, no-store', path)
         }
     })
 

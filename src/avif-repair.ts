@@ -52,7 +52,8 @@ export interface RepairResult {
     variant: StoredVariant
     /** bytes of the variant served, or -1 when it is the stored one, unread */
     size: number
-    /** a High profile AVIF served as stored: answer it uncacheable, never 304 */
+    /** answer it uncacheable and never 304: a High profile AVIF served as stored,
+     *  or a conversion of bytes the key no longer holds */
     deferred: boolean
 }
 
@@ -148,7 +149,20 @@ function readBounded(stream: NodeJS.ReadableStream, maxBytes: number,
  */
 async function replaceIfUnchanged(store: AbstractBlobStore, key: string, expected: Buffer, data: Buffer, signal: AbortSignal): Promise<boolean> {
     const own = (store as any).replaceIfUnchanged
-    if (typeof own === 'function') { return own.call(store, key, expected, data) }
+    if (typeof own === 'function') {
+        // the fs store takes no signal: the caller is released at it either way
+        const replace: Promise<boolean> = own.call(store, key, expected, data)
+        replace.catch(() => undefined)
+        return new Promise<boolean>((resolve, reject) => {
+            const onAbort = () => reject(storeAbortError(signal))
+            if (signal.aborted) { onAbort(); return }
+            signal.addEventListener('abort', onAbort, {once: true})
+            replace.then(
+                (v) => { signal.removeEventListener('abort', onAbort); resolve(v) },
+                (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
+            )
+        })
+    }
     let current: Buffer
     try {
         current = await readBounded(store.createReadStream({key, signal} as any), expected.length, signal)
@@ -228,12 +242,17 @@ export async function mainProfileVariant(
             return asStored('failed')
         }
         ctx.tag({repaired_variant: 'avif_high_profile'})
+        // the key changed under the repair (invalidated, re-rendered): this client
+        // still gets a Main profile image, but no cache may keep the old picture
+        let superseded = false
         if (opts.persist !== false) {
             try {
                 // a budget of its own: the request's may be spent by the encode, and
                 // a write that never lands means every later hit converts it again
                 const replaced = await replaceIfUnchanged(store, key, stored, converted, budgetSignal(undefined, STORE_OP_TIMEOUT_MS))
                 if (!replaced) {
+                    superseded = true
+                    ctx.tag({repaired_variant: 'avif_high_profile_superseded'})
                     ctx.log.info({imageKey: key}, 'stored variant changed during the AVIF repair, not replaced')
                 }
             } catch (err) {
@@ -242,7 +261,7 @@ export async function mainProfileVariant(
         }
         const stream = new PassThrough()
         stream.end(converted)
-        return {variant: {head: converted.subarray(0, HEAD_BYTES), stream}, size: converted.length, deferred: false}
+        return {variant: {head: converted.subarray(0, HEAD_BYTES), stream}, size: converted.length, deferred: superseded}
     } finally {
         inFlight.delete(key)
     }

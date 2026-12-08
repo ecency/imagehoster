@@ -175,7 +175,7 @@ describe('proxy formats', function() {
             const res = await tagged(query, accept)
             assert.equal(res.statusCode, 200)
             assert.equal(res.headers['content-type'], plain.headers['content-type'], 'still negotiated from Accept')
-            assert.equal(res.headers['cache-control'], 'no-store')
+            assert.equal(res.headers['cache-control'], 'no-cache, no-store')
         })
     }
 
@@ -191,7 +191,7 @@ describe('proxy formats', function() {
         const bot = await needle('get', url, null, {headers: {accept: '*/*'}})
         assert.equal(bot.statusCode, 200)
         assert.equal(bot.headers['content-type'], 'image/avif')
-        assert.equal(bot.headers['cache-control'], 'no-store')
+        assert.equal(bot.headers['cache-control'], 'no-cache, no-store')
         const old = await needle('get', url, null, {headers: {accept: OLD_ACCEPT}})
         assert.equal(old.statusCode, 200)
         assert.equal(old.headers['content-type'], 'image/jpeg')

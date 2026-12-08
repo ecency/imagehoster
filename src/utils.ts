@@ -735,8 +735,11 @@ export function isHighProfileAvif(head: Buffer): boolean {
     const brands = head.toString('latin1', 8, Math.min(head.length, 8 + head.readUInt32BE(0) - 8))
     if (!brands.includes('avif')) { return false }
     // every av1C in the head: an image with transparency has one for its alpha
-    // plane too, and libheif may write either first
-    for (let at = head.indexOf('av1C'); at >= 0 && at + 6 <= head.length; at = head.indexOf('av1C', at + 4)) {
+    // plane too, and libheif may write either first. Only before the image data
+    // (`mdat`), where the bytes could spell av1C by chance
+    const data = head.indexOf('mdat')
+    const end = data >= 0 ? data : head.length
+    for (let at = head.indexOf('av1C'); at >= 0 && at + 6 <= end; at = head.indexOf('av1C', at + 4)) {
         if ((head[at + 5] >> 5) !== 0) { return true }
     }
     return false

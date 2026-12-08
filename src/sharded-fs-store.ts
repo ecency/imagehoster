@@ -21,7 +21,8 @@ const SHARD_LEN = 6
  * Blobs are written here first and renamed into their shard. Inside the root, so
  * the rename stays on one filesystem; dot-named, so no shard walk lists it. A
  * worker killed mid-write leaves its temp file here, never beside a key, and a
- * store sweeps files older than STALE_TMP_MS when it starts.
+ * store sweeps files older than STALE_TMP_MS when it starts and every
+ * STALE_TMP_MS after.
  */
 const TMP_DIR = '.tmp'
 export const STALE_TMP_MS = 60 * 60 * 1000
@@ -49,9 +50,12 @@ export class ShardedFsStore {
     constructor(rootPath: string) {
         this.path = rootPath
         this.tmpDir = path.join(rootPath, TMP_DIR)
-        this.sweepTmp().then((n) => {
+        const sweep = () => this.sweepTmp().then((n) => {
             if (n > 0) { logger.info({ removed: n }, 'removed stale temp files from the file store') }
         }, (err) => logger.warn({ err }, 'file store temp sweep failed'))
+        void sweep()
+        // and on, for a file a worker left after this one started
+        setInterval(sweep, STALE_TMP_MS).unref()
     }
 
     /** Removes temp files older than [maxAgeMs], left by writes that never finished. */
@@ -192,6 +196,8 @@ export class ShardedFsStore {
         try {
             let current: Buffer
             try {
+                // a blob of another size is another blob: never read it into memory
+                if ((await fs.promises.stat(sPath)).size !== expected.length) return false
                 current = await fs.promises.readFile(sPath)
             } catch (err: any) {
                 if (err && err.code === 'ENOENT') return false

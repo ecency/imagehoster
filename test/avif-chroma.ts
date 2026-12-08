@@ -111,6 +111,8 @@ describe('avif chroma', function() {
         assert.equal(isHighProfileAvif(jpeg), false)
         assert.equal(isHighProfileAvif(await sharp(jpeg).webp().toBuffer()), false)
         assert.equal(isHighProfileAvif(high.subarray(0, 20)), false, 'a head cut before av1C reads as false')
+        assert.equal(isHighProfileAvif(Buffer.concat([main, Buffer.from([0x61, 0x76, 0x31, 0x43, 0x81, 0x20])])), false,
+            'bytes in the image data that spell a High av1C by chance are not read')
         assert.equal(isHighProfileAvif(Buffer.alloc(0)), false)
     })
 
@@ -333,6 +335,8 @@ describe('avif chroma', function() {
             b.end(stale)
             const [x, y] = await Promise.all([replacing, removing])
             assert.equal(av1Profile(await readStream(x!.variant.stream)), 0, 'this request still gets a Main profile image')
+            assert.equal(x!.deferred, true, 'but no cache may keep a conversion of bytes the key no longer holds')
+            assert.equal(y!.deferred, true)
             assert.equal(av1Profile(await readStream(y!.variant.stream)), 0)
             assert.ok((await readStream(proxyStore.createReadStream(replacedKey))).equals(fresh), 'the fresh render survives')
             await assert.rejects(readStream(proxyStore.createReadStream(removedKey)), 'the removed variant stays removed')
@@ -341,6 +345,21 @@ describe('avif chroma', function() {
                 try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
             }
         }
+    })
+
+    it('lets go of a hit when the write-back stalls past its store budget', async function() {
+        this.timeout(15000)
+        resetRepairState()
+        const stale = await fullChroma()
+        const stream = new PassThrough()
+        stream.end(stale)
+        // a store whose conditional replace never answers (a stalled disk)
+        const stalled: any = Object.create(proxyStore)
+        stalled.replaceIfUnchanged = () => new Promise<boolean>(() => undefined)
+        const started = Date.now()
+        const out = await mainProfileVariant(repairCtx(), stalled, `avif-repair-stalled-${ Date.now() }`, storedVariant(stale, stream), () => undefined)
+        assert(Date.now() - started < 3000, 'released at the store budget')
+        assert.equal(av1Profile(await readStream(out!.variant.stream)), 0, 'and still served the conversion')
     })
 
     it('does not try again for a while a variant that failed to convert, and serves it uncached', async function() {

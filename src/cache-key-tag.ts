@@ -42,6 +42,14 @@ export function stripCacheKeyTag(location: string): string {
  * request came through the CDN, and so that a missing tag means an edge rule
  * missed it.
  */
+/**
+ * What the guard answers. `no-cache` too, not only `no-store`: the Varnish VCL
+ * keeps an avatar or cover unless its Cache-Control says `no-cache`, and rewrites
+ * the header to a cacheable one, so a bare `no-store` was cached at Varnish for an
+ * hour and at the CDN under the key the guard exists to protect.
+ */
+const UNCACHEABLE = 'no-cache, no-store'
+
 export function makeCacheKeyTagGuard(edgeToken: string) {
     return async function cacheKeyTagGuard(ctx: KoaContext, next: () => Promise<any>) {
     await next()
@@ -59,12 +67,12 @@ export function makeCacheKeyTagGuard(edgeToken: string) {
         // cached and is the same for everyone
         const redirect = ctx.status >= 300 && ctx.status < 400
         if (edgeToken && !redirect && hasEdgeToken(ctx.get(EDGE_TOKEN_HEADER) || undefined, edgeToken)) {
-            ctx.set('Cache-Control', 'no-store')
+            ctx.set('Cache-Control', UNCACHEABLE)
         }
         return
     }
     if (Array.isArray(tag) || tag !== acceptBucket(ctx.get('accept'))) {
-        ctx.set('Cache-Control', 'no-store')
+        ctx.set('Cache-Control', UNCACHEABLE)
         return
     }
     // The catch-all group holds clients that name no image type (`*/*`) and ones
@@ -72,7 +80,7 @@ export function makeCacheKeyTagGuard(edgeToken: string) {
     // through (see needsMatchFallback), which the second cannot decode, so such a
     // body must not be cached under that group's key.
     if (tag === '0' && /^image\/(avif|heic|heif)$/.test(ctx.response.type)) {
-        ctx.set('Cache-Control', 'no-store')
+        ctx.set('Cache-Control', UNCACHEABLE)
     }
     }
 }

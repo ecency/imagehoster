@@ -119,7 +119,9 @@ describe('avatar', function() {
         assert.notEqual(good.headers['cache-control'], 'no-store', 'a matching tag keeps the normal policy')
         const bad = await needle('get', `${url}?_acc=0`, null, {headers: {accept: 'image/avif,image/webp,*/*'}})
         assert.equal(bad.statusCode, 200)
-        assert.equal(bad.headers['cache-control'], 'no-store')
+        // no-cache: the VCL keeps an avatar unless it says no-cache, and rewrites the
+        // header to a cacheable one, so a bare no-store would be cached at Varnish and the CDN
+        assert.equal(bad.headers['cache-control'], 'no-cache, no-store')
     })
 
     it('still rejects an invalid mixed-case name instead of redirecting it', async function() {
