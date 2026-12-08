@@ -723,6 +723,24 @@ export function supportsWebP(acceptHeader: string): boolean {
 /**
  * Detect AVIF support from Accept header for content negotiation
  */
+/**
+ * Whether these leading bytes of an AVIF (the head read off a stored variant) say
+ * its AV1 stream is a profile other than Main: sharp's default 4:4:4 chroma
+ * writes the High profile, which many Android phones cannot decode (see
+ * AVIF_OPTIONS). Reads `seq_profile` from the `av1C` property: the box type,
+ * then a marker/version byte, then three bits of profile. The box sits in the
+ * `meta` box at the start of the file, well inside the 16 KB head. Anything
+ * that is not an AVIF, or whose `av1C` is not in the head, reads as false.
+ */
+export function isHighProfileAvif(head: Buffer): boolean {
+    if (head.length < 12 || head.toString('latin1', 4, 8) !== 'ftyp') { return false }
+    const brands = head.toString('latin1', 8, Math.min(head.length, 8 + head.readUInt32BE(0) - 8))
+    if (!brands.includes('avif')) { return false }
+    const at = head.indexOf('av1C')
+    if (at < 0 || at + 6 > head.length) { return false }
+    return (head[at + 5] >> 5) !== 0
+}
+
 export function supportsAvif(acceptHeader: string): boolean {
     return namesImageType(acceptHeader, 'image/avif')
 }

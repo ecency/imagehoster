@@ -9,7 +9,7 @@ import type {Metadata} from 'sharp'
 import {URL} from 'url'
 import {isArchiveStore, KoaContext, proxyStore, retentionStore, uploadStore} from './common'
 import {
-    AVIF_EFFORT,
+    AVIF_OPTIONS,
     EMPTY_IMAGE_URL_PATTERNS,
     applyUrlReplacements,
     FETCH_DEADLINE_MS,
@@ -44,6 +44,7 @@ import {
     getSharpMetadataWithRetry,
     hasValidInvalidateKey,
     isBlacklistedUrl,
+    isHighProfileAvif,
     mimeMagic,
     needsMatchFallback,
     NeedleResponse,
@@ -558,14 +559,21 @@ async function handleProxy(ctx: KoaContext) {
             ctx.res.end()
         })
         const mimeType = await mimeMagic(head)
-        if (isPoisonedVariant(mimeType)) {
+        const highProfile = !isPoisonedVariant(mimeType) && isHighProfileAvif(head)
+        if (isPoisonedVariant(mimeType) || highProfile) {
             // The service never renders to HEIF, so a stored HEIF under a variant
             // key is a raw container written back when a multi-image HEIC was
             // mistaken for an animation (#43): unresized, and for most clients
             // undisplayable. Drop it and take the miss path, which re-renders from
             // the original or refetches; the repaired variant is stored on the way.
-            ctx.tag({repaired_variant: true})
-            ctx.log.warn({ imageKey, mimeType }, 'stored variant is a raw HEIF container, discarding and re-rendering')
+            // A stored 4:4:4 (High profile) AVIF, written before AVIF_OPTIONS, is
+            // repaired the same way: many Android phones cannot decode it.
+            ctx.tag({repaired_variant: highProfile ? 'avif_high_profile' : true})
+            if (highProfile) {
+                ctx.log.info({ imageKey }, 'stored variant is a High profile AVIF, discarding and re-rendering')
+            } else {
+                ctx.log.warn({ imageKey, mimeType }, 'stored variant is a raw HEIF container, discarding and re-rendering')
+            }
             abandonHit()
             try { await storeRemove(proxyStore, imageKey) } catch (_e) { /* best effort */ }
         } else {
@@ -921,7 +929,7 @@ async function handleProxy(ctx: KoaContext) {
                 break
             case OutputFormat.AVIF:
                 contentType = 'image/avif'
-                image.avif({quality: 50, effort: AVIF_EFFORT, force: true})
+                image.avif(AVIF_OPTIONS)
                 break
             default:
                 break

@@ -21,6 +21,7 @@ import {
   getUrlHashKey,
   hasValidInvalidateKey,
   isBlacklistedUrl,
+  isHighProfileAvif,
   mimeMagic,
   OutputFormat,
   purgeCache,
@@ -177,6 +178,15 @@ async function handleCover(ctx: KoaContext) {
     } catch (err) {
       ctx.log.warn({ err: (err as Error).message, imageKey }, 'cached variant read failed or timed out, treating as a miss')
     }
+  }
+  // A stored 4:4:4 (High profile) AVIF, written before AVIF_OPTIONS, is not
+  // served: many Android phones cannot decode it. The miss path renders the
+  // variant again and stores it over this one.
+  if (cachedVariant && isHighProfileAvif(cachedVariant.head)) {
+    ctx.tag({ repaired_variant: 'avif_high_profile' })
+    const stale = cachedVariant.stream as NodeJS.ReadableStream & { destroy?: () => void }
+    if (stale.destroy) { stale.destroy() }
+    cachedVariant = undefined
   }
   if (cachedVariant) {
     ctx.tag({ store: 'resized' })

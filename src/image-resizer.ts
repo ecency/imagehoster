@@ -1,7 +1,7 @@
 // utils/image-resizer.ts
 import type {Metadata} from 'sharp'
 import { runEncode } from './encode-limit'
-import { AVIF_EFFORT } from './constants'
+import { AVIF_OPTIONS } from './constants'
 import { APIError } from './error'
 import {
     applyOrientation, buildSharpPipeline, getProxyImageLimits, isAnimatedSource, mimeMagic,
@@ -123,7 +123,7 @@ export async function resizeImageWithOptions(
             break
         case OutputFormat.AVIF:
             contentType = 'image/avif'
-            image.avif({ quality: 50, effort: AVIF_EFFORT, force: true })
+            image.avif(AVIF_OPTIONS)
             break
     }
 

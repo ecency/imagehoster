@@ -1,7 +1,7 @@
 import Sharp from 'sharp'
 import {KoaContext} from './common'
 import {clientGoneSignal, runEncode} from './encode-limit'
-import { AVIF_EFFORT, MAX_INPUT_PIXELS } from './constants'
+import { AVIF_OPTIONS, MAX_INPUT_PIXELS } from './constants'
 import {cacheControlFor, etagFor, fallbackImage} from './served-image'
 import {OutputFormat, ScalingMode} from './utils'
 
@@ -55,7 +55,7 @@ export async function serveOrBuildFallbackImage(
             contentType = 'image/webp'
             break
         case OutputFormat.AVIF:
-            image.avif({ force: true, quality: 50, effort: AVIF_EFFORT })
+            image.avif(AVIF_OPTIONS)
             contentType = 'image/avif'
             break
         case OutputFormat.Match:
