@@ -332,6 +332,8 @@ curl https://images.ecency.com/u/username/avatar
 
 Responses carry `Vary: Accept`. Caches that honour it (Varnish, browsers) keep one copy per format. Cloudflare does not: it stores one body per URL, so the CDN in front of this service has URL rewrites that add a cache-key tag per Accept group (`_acc=avif`, `_acc=webp`, `_acc=0`, and a never-cached `_acc=x` for headers it cannot classify safely) to negotiated `/p/` and `/u/` requests. The service never renders from the tag, and answers `no-store` when a tag does not match the request's own Accept group, so a client cannot fill another group's cache entry. If you run it behind Cloudflare yourself, see `scripts/cloudflare-accept-buckets.sh`.
 
+AVIF is written with 4:2:0 chroma, the AV1 Main profile that every AVIF decoder supports. Android requires only Main, and many phones cannot decode the High profile that 4:4:4 chroma produces.
+
 ### HDR AVIF Support
 
 The Docker image builds libvips and libheif from source, with libde265 for HEIC decode and libaom for AVIF decode and encode. dav1d is built as well, but nothing links it yet (see the note in the Dockerfile).

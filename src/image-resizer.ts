@@ -1,7 +1,7 @@
 // utils/image-resizer.ts
 import type {Metadata} from 'sharp'
 import { runEncode } from './encode-limit'
-import { AVIF_EFFORT } from './constants'
+import { AVIF_OPTIONS } from './constants'
 import { APIError } from './error'
 import {
     applyOrientation, buildSharpPipeline, getProxyImageLimits, isAnimatedSource, mimeMagic,
@@ -100,6 +100,9 @@ export async function resizeImageWithOptions(
             } else if (contentType === 'image/heic' || contentType === 'image/heif') {
                 contentType = 'image/jpeg'
                 image.jpeg({ quality: 80, force: true })
+            } else if (contentType === 'image/avif') {
+                // a kept AVIF is re-encoded, 4:4:4 (High profile) by sharp's default
+                image.avif(AVIF_OPTIONS)
             } else if (forceStill && isAnimated) {
                 // Client negotiated neither WebP nor AVIF: emit a still PNG so we
                 // never ship a (single-frame) GIF from a flattened animation.
@@ -123,7 +126,7 @@ export async function resizeImageWithOptions(
             break
         case OutputFormat.AVIF:
             contentType = 'image/avif'
-            image.avif({ quality: 50, effort: AVIF_EFFORT, force: true })
+            image.avif(AVIF_OPTIONS)
             break
     }
 

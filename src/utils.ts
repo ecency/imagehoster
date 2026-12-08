@@ -14,7 +14,7 @@ import type {Metadata, Sharp as SharpImage} from 'sharp'
 import { URL } from 'url'
 
 import { domainBlacklist, imageBlacklist } from './blacklist'
-import { INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_INPUT_PIXELS } from './constants'
+import { AVIF_OPTIONS, INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_INPUT_PIXELS } from './constants'
 import { APIError } from './error'
 import {fetchImageWithFallbacks} from './fetch-image'
 import { logger } from './logger'
@@ -518,7 +518,19 @@ export function getProxyImageLimits() {
  * is the original query plus `&_acc=<group>`, `?&_acc=<group>` when it had none.
  */
 export const CACHE_KEY_TAG = '_acc'
-export const CACHE_KEY_TAG_VALUES = ['avif', 'webp', '0']
+/**
+ * The AVIF group's tag, which also names the AVIF encoding: bump it when the
+ * AVIF this service writes changes, and every edge copy of the old encoding
+ * drops out of use with no purge. `avif420`: 4:2:0 chroma, the AV1 Main profile
+ * (see AVIF_OPTIONS); the edge copies under `avif` hold 4:4:4 (High profile)
+ * that many Android phones cannot decode. Explicit `format=avif` /p/ requests
+ * are tagged with it too, though they are not negotiated, so their key changes
+ * with the encoding as well.
+ */
+export const AVIF_CACHE_KEY_TAG = 'avif420'
+/** Earlier AVIF tags the origin still accepts while the edge rules move to the new one. */
+export const PREVIOUS_AVIF_CACHE_KEY_TAGS = ['avif']
+export const CACHE_KEY_TAG_VALUES = [AVIF_CACHE_KEY_TAG, 'webp', '0']
 const EXPLICIT_PROXY_FORMATS = new Set(['jpeg', 'jpg', 'png', 'webp', 'avif'])
 
 /** Whether the output format is negotiated: every /u/ image, and /p/ unless the query names one explicit format. */
@@ -568,6 +580,9 @@ export function expandPurgeUrls(value: string | string[]): string[] {
                 for (const tag of CACHE_KEY_TAG_VALUES) {
                     out.add(`${url}${search ? '' : '?'}&${CACHE_KEY_TAG}=${tag}`)
                 }
+            } else if (parsed.pathname.startsWith('/p/') && formats.length === 1 && formats[0] === 'avif') {
+                // an explicit AVIF is keyed on the encoding's tag (see AVIF_CACHE_KEY_TAG)
+                out.add(`${url}&${CACHE_KEY_TAG}=${AVIF_CACHE_KEY_TAG}`)
             }
         }
     }
@@ -721,6 +736,41 @@ export function supportsWebP(acceptHeader: string): boolean {
 }
 
 /**
+ * Whether these leading bytes of an AVIF (the head read off a stored variant) say
+ * its AV1 stream is a profile other than Main: sharp's default 4:4:4 chroma
+ * writes the High profile, which many Android phones cannot decode (see
+ * AVIF_OPTIONS). Reads `seq_profile` from the `av1C` property: the box type,
+ * then a marker/version byte, then three bits of profile. The box sits in the
+ * `meta` box at the start of the file, well inside the 16 KB head. True when
+ * any `av1C` in that box is not Main. Anything that is not an AVIF, or whose `av1C`
+ * is not in the head, reads as false.
+ */
+export function isHighProfileAvif(head: Buffer): boolean {
+    if (head.length < 12 || head.toString('latin1', 4, 8) !== 'ftyp') { return false }
+    const brands = head.toString('latin1', 8, Math.min(head.length, 8 + head.readUInt32BE(0) - 8))
+    if (!brands.includes('avif')) { return false }
+    // every av1C inside the top-level `meta` box: an image with transparency has
+    // one for its alpha plane too, and libheif may write either first. Only there,
+    // never in image data or other boxes, where bytes can spell av1C by chance
+    let meta: [number, number] | undefined
+    for (let box = 0; box + 8 <= head.length;) {
+        let size = head.readUInt32BE(box)
+        if (size === 1 && box + 16 <= head.length) { size = Number(head.readBigUInt64BE(box + 8)) }
+        if (head.toString('latin1', box + 4, box + 8) === 'meta') {
+            meta = [box + 8, size === 0 ? head.length : Math.min(head.length, box + size)]
+            break
+        }
+        if (size < 8) { break } // 0 (to the end of the file) or malformed
+        box += size
+    }
+    if (!meta) { return false }
+    for (let at = head.indexOf('av1C', meta[0]); at >= 0 && at + 6 <= meta[1]; at = head.indexOf('av1C', at + 4)) {
+        if ((head[at + 5] >> 5) !== 0) { return true }
+    }
+    return false
+}
+
+/**
  * Detect AVIF support from Accept header for content negotiation
  */
 export function supportsAvif(acceptHeader: string): boolean {
@@ -830,6 +880,9 @@ export function applyMatchFallbackFormat(
     hasAlpha?: boolean
 ): string {
     if (!needsMatchFallback(contentType, acceptHeader)) {
+        // A kept AVIF is still re-encoded, and sharp would write it 4:4:4 (the AV1
+        // High profile) by default
+        if (contentType.toLowerCase() === 'image/avif') { image.avif(AVIF_OPTIONS) }
         return contentType
     }
 

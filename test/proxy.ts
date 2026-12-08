@@ -283,7 +283,8 @@ describe('proxy', function() {
             const source = 'http://review.invalid/cached-avif.jpg'
             const key = getImageKey('U' + multihash.toB58String(multihash.encode(
                 createHash('sha1').update(source).digest(), 'sha1')), {width: 100, mode: ScalingMode.Fit, format: OutputFormat.Match} as any)
-            const avif = await sharp(path.resolve(__dirname, 'test.jpg')).resize(100).avif().toBuffer()
+            // 4:2:0, as the service writes AVIF: a stored 4:4:4 one is re-rendered instead (avif-chroma.ts)
+            const avif = await sharp(path.resolve(__dirname, 'test.jpg')).resize(100).avif({chromaSubsampling: '4:2:0'}).toBuffer()
             await storeWrite(proxyStore, key, avif)
             const url = `http://localhost:${ port }/p/${ base58Enc(source) }?width=100&mode=fit&format=match`
             const gate = require('./../src/encode-limit')

@@ -17,6 +17,16 @@ import { logger } from './logger'
 
 const SHARD_LEN = 6
 
+/**
+ * Blobs are written here first and renamed into their shard. Inside the root, so
+ * the rename stays on one filesystem; dot-named, so no shard walk lists it. A
+ * worker killed mid-write leaves its temp file here, never beside a key, and a
+ * store sweeps files older than STALE_TMP_MS when it starts and every
+ * STALE_TMP_MS after.
+ */
+const TMP_DIR = '.tmp'
+export const STALE_TMP_MS = 60 * 60 * 1000
+
 function shardDir(key: string): string {
     if (key.length >= SHARD_LEN) {
         return key.slice(0, SHARD_LEN)
@@ -32,12 +42,74 @@ function flatPath(root: string, key: string): string {
     return path.join(root, key)
 }
 
+async function sweepTmpDir(tmpDir: string, maxAgeMs: number): Promise<number> {
+    let names: string[]
+    try {
+        names = await fs.promises.readdir(tmpDir)
+    } catch (err: any) {
+        if (err && err.code === 'ENOENT') return 0
+        throw err
+    }
+    const cutoff = Date.now() - maxAgeMs
+    let removed = 0
+    for (const name of names) {
+        const file = path.join(tmpDir, name)
+        try {
+            const stat = await fs.promises.stat(file)
+            if (stat.mtimeMs < cutoff) {
+                await fs.promises.unlink(file)
+                removed++
+            }
+        } catch (_e) { /* taken by its writer or another sweep */ }
+    }
+    return removed
+}
+
+const sweptDirs = new Set<string>()
+let sweepTimer: NodeJS.Timeout | undefined
+
+function sweepLogged(tmpDir: string) {
+    return sweepTmpDir(tmpDir, STALE_TMP_MS).then((n) => {
+        if (n > 0) { logger.info({ removed: n, tmpDir }, 'removed stale temp files from the file store') }
+    }, (err) => logger.warn({ err, tmpDir }, 'file store temp sweep failed'))
+}
+
 export class ShardedFsStore {
     readonly path: string
+    readonly tmpDir: string
     private ensuredDirs = new Set<string>()
 
     constructor(rootPath: string) {
         this.path = rootPath
+        this.tmpDir = path.join(rootPath, TMP_DIR)
+        void sweepLogged(this.tmpDir)
+        // and on, for a file a worker left after this one started: one timer for
+        // every store root, holding paths, never store instances
+        sweptDirs.add(this.tmpDir)
+        if (!sweepTimer) {
+            sweepTimer = setInterval(() => { for (const dir of sweptDirs) { void sweepLogged(dir) } }, STALE_TMP_MS)
+            sweepTimer.unref()
+        }
+    }
+
+    /** Removes temp files older than [maxAgeMs], left by writes that never finished. */
+    sweepTmp(maxAgeMs: number = STALE_TMP_MS): Promise<number> {
+        return sweepTmpDir(this.tmpDir, maxAgeMs)
+    }
+
+    private async writeTmp(key: string, data: Buffer): Promise<string> {
+        if (!this.ensuredDirs.has(this.tmpDir)) {
+            await fs.promises.mkdir(this.tmpDir, { recursive: true })
+            this.ensuredDirs.add(this.tmpDir)
+        }
+        const tmp = path.join(this.tmpDir, `${ key }.${ process.pid }.${ Date.now() }.${ Math.random().toString(36).slice(2) }.tmp`)
+        try {
+            await fs.promises.writeFile(tmp, data)
+        } catch (err) {
+            await fs.promises.unlink(tmp).catch(() => undefined)
+            throw err
+        }
+        return tmp
     }
 
     private ensureDir(dirPath: string, cb: (err?: any) => void) {
@@ -113,7 +185,46 @@ export class ShardedFsStore {
         const dir = path.dirname(sPath)
         await fs.promises.mkdir(dir, { recursive: true })
         this.ensuredDirs.add(dir)
-        await fs.promises.writeFile(sPath, data)
+        // Written aside and renamed over the key: rename is atomic, so a read
+        // already open keeps the old blob and a new one gets the whole new blob.
+        // writeFile in place empties the file first, and a concurrent hit could
+        // serve (and a CDN keep for a year) an empty or half-written image.
+        const tmp = await this.writeTmp(key, data)
+        try {
+            await fs.promises.rename(tmp, sPath)
+        } catch (err) {
+            await fs.promises.unlink(tmp).catch(() => undefined)
+            throw err
+        }
+    }
+
+    /**
+     * Replaces [key] with [data] only while it holds [expected]: false, and
+     * nothing written, when the key is gone or holds anything else. The new blob
+     * is written first, so the compare and the rename are back to back; a write
+     * landing between those two calls is the one race left open.
+     */
+    async replaceIfUnchanged(key: string, expected: Buffer, data: Buffer): Promise<boolean> {
+        const sPath = shardedPath(this.path, key)
+        const tmp = await this.writeTmp(key, data)
+        let renamed = false
+        try {
+            let current: Buffer
+            try {
+                // a blob of another size is another blob: never read it into memory
+                if ((await fs.promises.stat(sPath)).size !== expected.length) return false
+                current = await fs.promises.readFile(sPath)
+            } catch (err: any) {
+                if (err && err.code === 'ENOENT') return false
+                throw err
+            }
+            if (!current.equals(expected)) return false
+            await fs.promises.rename(tmp, sPath)
+            renamed = true
+            return true
+        } finally {
+            if (!renamed) await fs.promises.unlink(tmp).catch(() => undefined)
+        }
     }
 
     /** Reports the size as a third argument: the validator of a stored variant includes it. */

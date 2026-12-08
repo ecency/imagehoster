@@ -30,6 +30,18 @@ export const INTERNAL_SERVICE_ORIGINS = INTERNAL_SERVICE_BASE_URLS.map((url) => 
 export const AVIF_EFFORT = 2
 
 /**
+ * Every AVIF this service writes. Chroma is subsampled 4:2:0, which makes the
+ * AV1 stream the Main profile. Sharp's default, 4:4:4, makes it the High
+ * profile, and Android requires decoders for Main only: many phones (Android 12
+ * and later, where AVIF is otherwise supported) cannot decode High, and every
+ * image then stays blank in apps that asked for AVIF. 4:2:0 is also what
+ * browsers and other encoders default to, and it is smaller and cheaper to
+ * encode. Stored variants written before this are re-rendered when read (see
+ * isHighProfileAvif).
+ */
+export const AVIF_OPTIONS = {quality: 50, effort: AVIF_EFFORT, chromaSubsampling: '4:2:0', force: true} as const
+
+/**
  * Maximum input pixels (width * height) Sharp will decode before throwing.
  * Guards worker memory against decompression bombs and huge-dimension images: a
  * 16000x16000 image decodes to ~1GB of raw RGBA, and a handful in flight will

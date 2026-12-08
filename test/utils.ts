@@ -1284,13 +1284,13 @@ describe('expandPurgeUrls', function() {
     })
 
     // The CDN keys negotiated requests on the query its rewrite produced: the
-    // original query plus `&_acc=<group>`, so `?&_acc=avif` when there was none.
+    // original query plus `&_acc=<group>`, so `?&_acc=avif420` when there was none.
     // A purge naming only the untagged URL would clear nothing.
     it('names every Accept group\'s CDN key for a negotiated URL', function() {
         const out = expandPurgeUrls(`${primary}/u/alice/avatar/small`)
         for (const origin of [primary, legacy]) {
             assert.ok(out.includes(`${origin}/u/alice/avatar/small`))
-            for (const tag of ['avif', 'webp', '0']) {
+            for (const tag of ['avif420', 'webp', '0']) {
                 assert.ok(out.includes(`${origin}/u/alice/avatar/small?&_acc=${tag}`), `${origin} ${tag}`)
             }
         }
@@ -1300,12 +1300,21 @@ describe('expandPurgeUrls', function() {
 
     it('rebuilds every group from a URL that already carries the tag (an invalidate through the CDN)', function() {
         const out = expandPurgeUrls([`${primary}/u/alice/avatar/small?&_acc=webp`, `${primary}/p/tok?format=match&_acc=0`])
-        for (const tag of ['avif', 'webp', '0']) {
+        for (const tag of ['avif420', 'webp', '0']) {
             assert.ok(out.includes(`${legacy}/u/alice/avatar/small?&_acc=${tag}`), tag)
             assert.ok(out.includes(`${primary}/p/tok?format=match&_acc=${tag}`), tag)
         }
         assert.ok(out.includes(`${primary}/u/alice/avatar/small`))
         assert.ok(!out.some((u) => /_acc=[^&]*&_acc=/.test(u)), 'never a doubled tag')
+    })
+
+    it('names the encoding-tagged CDN key of an explicit AVIF URL', function() {
+        const out = expandPurgeUrls(`${primary}/p/tok?format=avif&width=100`)
+        for (const origin of [primary, legacy]) {
+            assert.ok(out.includes(`${origin}/p/tok?format=avif&width=100`))
+            assert.ok(out.includes(`${origin}/p/tok?format=avif&width=100&_acc=avif420`), origin)
+        }
+        assert.equal(out.length, 2 * INTERNAL_SERVICE_ORIGINS.length)
     })
 
     it('leaves explicit-format proxy URLs and other paths untagged', function() {
