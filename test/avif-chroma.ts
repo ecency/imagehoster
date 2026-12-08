@@ -6,9 +6,11 @@ import * as http from 'http'
 import * as multihash from 'multihashes'
 import needle from 'needle'
 import * as path from 'path'
+import {PassThrough} from 'stream'
 import sharp from 'sharp'
 
 import {app} from './../src/app'
+import {mainProfileVariant} from './../src/avif-repair'
 import {proxyStore} from './../src/common'
 import {
     base58Enc, getImageKey, getUrlHashKey, isHighProfileAvif, OutputFormat, readStream, ScalingMode, storeRemove, storeWrite,
@@ -128,6 +130,29 @@ describe('avif chroma', function() {
             assert.deepEqual([got.width, got.height], [want.width, want.height], 'the stored image itself, not the default placeholder')
             assert.equal(res.headers['cache-control'], 'public,max-age=31536000,immutable')
             assert.equal(av1Profile(await readStream(proxyStore.createReadStream(key))), 0, 'and stored in place')
+        } finally {
+            try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
+        }
+    })
+
+    it('stores a repair even when the request budget ran out during the conversion', async function() {
+        this.slow(3000)
+        this.timeout(15000)
+        const key = `avif-repair-budget-${ Date.now() }`
+        const stale = await fullChroma()
+        await storeWrite(proxyStore, key, stale)
+        const stream = new PassThrough()
+        stream.end(stale)
+        // the read gets a live budget; any store call after it finds the request budget spent
+        let calls = 0
+        const storeSignal = () => (calls++ === 0 ? AbortSignal.timeout(5000) : AbortSignal.abort())
+        const ctx: any = {log: {warn() { /* quiet */ }, info() { /* quiet */ }}, tag() { /* quiet */ }}
+        try {
+            const out = await mainProfileVariant(ctx, proxyStore, key, {head: stale.subarray(0, 16384), stream}, {width: 90}, storeSignal)
+            assert(out, 'the stored bytes were read')
+            assert.equal(av1Profile(await readStream(out!.variant.stream)), 0)
+            assert.equal(av1Profile(await readStream(proxyStore.createReadStream(key))), 0,
+                'the repair must be written back, or every later hit converts it again')
         } finally {
             try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
         }

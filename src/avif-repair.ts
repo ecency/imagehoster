@@ -12,7 +12,7 @@ import {PassThrough} from 'stream'
 import Sharp from 'sharp'
 
 import {KoaContext} from './common'
-import {AVIF_OPTIONS, MAX_INPUT_PIXELS} from './constants'
+import {AVIF_OPTIONS, budgetSignal, MAX_INPUT_PIXELS, STORE_OP_TIMEOUT_MS} from './constants'
 import {clientGoneSignal, runEncode} from './encode-limit'
 import {isHighProfileAvif, readStream, storeWrite} from './utils'
 
@@ -64,7 +64,10 @@ export async function mainProfileVariant(
             bytes = converted
             ctx.tag({repaired_variant: 'avif_high_profile'})
             try {
-                await storeWrite(store, key, converted, storeSignal())
+                // a budget of its own: the request's may be spent by the queue and
+                // the encode, and a write that never lands means every later hit
+                // converts the same variant again
+                await storeWrite(store, key, converted, budgetSignal(undefined, STORE_OP_TIMEOUT_MS))
             } catch (err) {
                 ctx.log.warn({err: (err as Error).message, imageKey: key}, 'repaired AVIF variant not stored')
             }
