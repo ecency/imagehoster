@@ -5,10 +5,16 @@ import {AddressInfo} from 'net'
 import needle from 'needle'
 import sharp from 'sharp'
 
+import {createHash} from 'crypto'
+import multihash from 'multihashes'
+
 import {app} from './../src/app'
+import {proxyStore} from './../src/common'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
+import {isStillWebp} from './../src/proxy'
 import {AVIF_STAND_IN_CACHE_CONTROL} from './../src/served-image'
-import {base58Enc} from './../src/utils'
+import {base58Enc, storeRemove} from './../src/utils'
+import {makeAnimatedGif} from './animated-gif-fixture'
 
 const deferred = () => {
     let release!: () => void
@@ -37,15 +43,18 @@ describe('WebP first for AVIF clients', function() {
     const server = http.createServer(app.callback())
     let jpeg: Buffer
     let fetches = 0
-    const imageServer = http.createServer((_req, res) => {
+    const gif = makeAnimatedGif({width: 200, height: 150, frames: 8, noisy: true})
+    const imageServer = http.createServer((req, res) => {
         fetches++
-        res.writeHead(200, {'content-type': 'image/jpeg'})
-        res.end(jpeg)
+        const isGif = (req.url || '').endsWith('.gif')
+        res.writeHead(200, {'content-type': isGif ? 'image/gif' : 'image/jpeg'})
+        res.end(isGif ? gif : jpeg)
     })
+    const origKeyOf = (src: string) => 'U' + multihash.toB58String(multihash.encode(createHash('sha1').update(src).digest(), 'sha1'))
     let port = 0
     let imagePort = 0
     let n = 0
-    const newSource = () => `http://localhost:${imagePort}/webp-first-${Date.now()}-${n++}.jpg`
+    const newSource = (ext = 'jpg') => `http://localhost:${imagePort}/webp-first-${Date.now()}-${n++}.${ext}`
     const url = (src: string, query: string) => `http://localhost:${port}/p/${base58Enc(src)}?${query}`
     const get = (u: string, accept: string, headers: {[k: string]: string} = {}) =>
         needle('get', u, null, {follow_max: 0, headers: {accept, ...headers}})
@@ -157,6 +166,75 @@ describe('WebP first for AVIF clients', function() {
             {follow_max: 0, headers: {'accept': AVIF_ACCEPT, 'x-invalidate-key': 'test-invalidate-token'}})
         assert.strictEqual(res.statusCode, 200)
         assert.strictEqual(res.headers['content-type'], 'image/avif')
+    })
+
+    it('keeps a legacy request, which is never stored, on AVIF with the year lifetime', async function() {
+        this.timeout(20000)
+        const res = await get(url(newSource(), 'format=match&mode=fit&width=600&_src=legacy'), AVIF_ACCEPT)
+        assert.strictEqual(res.statusCode, 200)
+        assert.strictEqual(res.headers['content-type'], 'image/avif')
+        assert.match(String(res.headers['cache-control']), /immutable/)
+    })
+
+    it('serves the stored WebP rather than fetch the original again for the AVIF', async function() {
+        this.timeout(20000)
+        const src = newSource()
+        const variant = url(src, 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(first.headers['content-type'], 'image/webp')
+        await storeRemove(proxyStore, origKeyOf(src)) // pruned, or too large to keep
+        const before = fetches
+        const again = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(again.statusCode, 200)
+        assert.strictEqual(again.headers['content-type'], 'image/webp')
+        assert.strictEqual(again.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+        assert.strictEqual(again.headers['etag'], first.headers['etag'])
+        assert.strictEqual(fetches, before, 'no upstream fetch')
+    })
+
+    it('answers an animation with its stored WebP for good, without a second animated encode', async function() {
+        this.timeout(30000)
+        const variant = url(newSource('gif'), 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(first.statusCode, 200)
+        assert.strictEqual(first.headers['content-type'], 'image/webp')
+        assert.ok(((await sharp(first.body, {animated: true}).metadata()).pages || 1) > 1, 'fixture renders animated')
+        const again = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(again.headers['content-type'], 'image/webp')
+        assert.match(String(again.headers['cache-control']), /immutable/)
+        assert.strictEqual(again.headers['etag'], first.headers['etag'], 'the stored render, not a new one')
+    })
+
+    it('tells a still WebP from an animated one or another format by its head', async function() {
+        const still = await sharp({create: {width: 40, height: 30, channels: 3, background: '#888'}}).webp().toBuffer()
+        const alpha = await sharp({create: {width: 40, height: 30, channels: 4, background: {r: 1, g: 2, b: 3, alpha: 0.5}}})
+            .webp().toBuffer()
+        const animated = await sharp(gif, {animated: true}).webp().toBuffer()
+        assert.strictEqual(isStillWebp(still), true)
+        assert.strictEqual(isStillWebp(alpha), true, 'VP8X without the animation flag')
+        assert.strictEqual(isStillWebp(animated), false)
+        assert.strictEqual(isStillWebp(gif), false)
+        assert.strictEqual(isStillWebp(still.subarray(0, 10)), false, 'too short to tell')
+    })
+
+    it('clears the WebP sibling too when an AVIF client invalidates', async function() {
+        this.timeout(20000)
+        const variant = url(newSource(), 'format=match&mode=fit&width=600')
+        const old = await get(variant, AVIF_ACCEPT) // stores the WebP
+        const original = jpeg
+        jpeg = await sharp({create: {width: 1600, height: 1000, channels: 3, background: {r: 20, g: 40, b: 220}}}).jpeg().toBuffer()
+        try {
+            const inv = await needle('get', variant + '&invalidate=1', null,
+                {follow_max: 0, headers: {'accept': AVIF_ACCEPT, 'x-invalidate-key': 'test-invalidate-token'}})
+            assert.strictEqual(inv.statusCode, 200)
+            const webp = await get(variant, WEBP_ACCEPT)
+            assert.strictEqual(webp.headers['content-type'], 'image/webp')
+            assert.notStrictEqual(webp.headers['etag'], old.headers['etag'], 'the stale WebP is gone')
+            const {dominant} = await sharp(webp.body).stats()
+            assert.ok(dominant.b > dominant.r, 'rendered from the new original')
+        } finally {
+            jpeg = original
+        }
     })
 
     it('leaves clients without AVIF as they were', async function() {

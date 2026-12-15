@@ -298,18 +298,53 @@ interface GuardState {
  * answered with the WebP variant (#94). AVIF is the costliest encode we run, and
  * many variants are requested once and never again, so the AVIF is made only for
  * a size asked for a second time (its WebP is then stored) with an encode slot
- * free right now. Every client that takes AVIF decodes WebP, so the WebP body is
+ * free right now and the original at hand (never a second upstream fetch, which
+ * could end in a placeholder where a good WebP is stored). An animation, or a
+ * source passed through, stored under the WebP key is the final answer: its
+ * AVIF render would be the same bytes. Every client that takes AVIF decodes WebP, so the WebP body is
  * safe under the AVIF cache key; it goes out with AVIF_STAND_IN_CACHE_CONTROL so
  * a later request can replace it. Not for an explicit format (the client named
- * it), a size below the encode gate (cheap either way), a blur placeholder, or an
- * invalidate/ignorecache request (it asked for a fresh render of this variant).
+ * it), a size below the encode gate (cheap either way), a blur placeholder, a
+ * legacy request (never stored), or an invalidate/ignorecache request (it asked
+ * for a fresh render of this variant).
  */
-export function webpFirstForAvif(input: {negotiated: boolean, options: ProxyOptions, bypassCache: boolean}): boolean {
-    const {negotiated, options, bypassCache} = input
-    if (!negotiated || bypassCache) { return false }
+export function webpFirstForAvif(
+    input: {negotiated: boolean, options: ProxyOptions, bypassCache: boolean, legacy: boolean},
+): boolean {
+    const {negotiated, options, bypassCache, legacy} = input
+    // a legacy request is never stored, so it would never get past the WebP
+    if (!negotiated || bypassCache || legacy) { return false }
     if (options.format !== OutputFormat.AVIF) { return false }
     // also false for a blur placeholder, which is never gated
     return encodeNeedsSlot(options)
+}
+
+/**
+ * Whether stored variant bytes are a still WebP, read from the first 21 bytes:
+ * RIFF....WEBP, then either a simple VP8/VP8L stream or a VP8X header whose
+ * flags byte (offset 20) does not set the animation bit. Anything else (an
+ * animated WebP, or a source passed through under the WebP key, such as a GIF)
+ * is not, and nothing shorter can be told apart.
+ */
+export function isStillWebp(head: Buffer): boolean {
+    if (head.length < 21) { return false }
+    if (head.toString('latin1', 0, 4) !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WEBP') { return false }
+    if (head.toString('latin1', 12, 16) !== 'VP8X') { return true }
+    return (head[20] & 0x02) === 0
+}
+
+/** The first bytes of a stored blob, or undefined when it cannot be read in time. */
+async function storedHead(store: AbstractBlobStore, key: string, signal: AbortSignal): Promise<Buffer | undefined> {
+    const input = store.createReadStream({key, signal} as any)
+    try {
+        const {head, stream} = await streamHeadBounded(input, 64, signal)
+        const s = stream as any
+        if (s.destroy) { s.destroy() }
+        if ((input as any).destroy) { (input as any).destroy() }
+        return head
+    } catch (_err) {
+        return undefined
+    }
 }
 
 /** An encode slot is free in this worker right now, with nobody waiting for one. */
@@ -513,6 +548,10 @@ async function handleProxy(ctx: KoaContext) {
         )
     }
     let imageKey = getImageKey(origKey, options)
+    const negotiated = ctx.query['format'] === undefined || ctx.query['format'] === 'match'
+    // the WebP an AVIF client may have been answered with (#94)
+    const webpSiblingKey = negotiated && options.format === OutputFormat.AVIF
+        ? getImageKey(origKey, {...options, format: OutputFormat.WEBP}) : undefined
     // No validator yet: a real variant's ETag is derived from its stored bytes
     // (see realEtag), so it is set once those are in hand, on a hit or a render
     ctx.tag({imageKey})
@@ -525,6 +564,9 @@ async function handleProxy(ctx: KoaContext) {
             await storeRemove(proxyStore, imageKey)
             ctx.log.debug({ imageKey }, 'removed resized imageKey due to invalidate')
         } catch (_e) { /* may not exist */ }
+        if (webpSiblingKey) {
+            try { await storeRemove(proxyStore, webpSiblingKey) } catch (_e) { /* may not exist */ }
+        }
         if (!usesUploadStore) {
             try {
                 await storeRemove(origStore, origKey)
@@ -555,21 +597,29 @@ async function handleProxy(ctx: KoaContext) {
     // with the WebP variant, rendered now if need be, short-lived, so the AVIF
     // encode is spent only on sizes that are asked for again. See webpFirstForAvif.
     let avifStandIn = false
-    if (!variantStat.exists && webpFirstForAvif({
-        negotiated: ctx.query['format'] === undefined || ctx.query['format'] === 'match',
-        options,
-        bypassCache: shouldBypassCache,
+    if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
+        negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy,
     })) {
-        const webpOptions = {...options, format: OutputFormat.WEBP}
-        const webpKey = getImageKey(origKey, webpOptions)
-        const webpStat = await storeStatBounded(proxyStore, webpKey, storeSignal(), ctx.log, 'variant')
-        if (!webpStat.exists || !encoderFreeNow()) {
-            avifStandIn = true
-            options.format = OutputFormat.WEBP
-            imageKey = webpKey
-            variantStat = webpStat
-            ctx.tag({avif_stand_in: webpStat.exists ? 'stored-webp' : 'render-webp', imageKey})
+        const webpStat = await storeStatBounded(proxyStore, webpSiblingKey, storeSignal(), ctx.log, 'variant')
+        let decision: 'render-webp' | 'stored-webp' | 'stored-final' | 'render-avif' = 'render-webp'
+        if (webpStat.exists) {
+            decision = 'stored-webp'
+            const head = await storedHead(proxyStore, webpSiblingKey, storeSignal())
+            if (head && !isStillWebp(head)) {
+                decision = 'stored-final'
+            } else if (head && encoderFreeNow()
+                && (await storeStatBounded(origStore, origKey, storeSignal(), ctx.log, 'original')).exists) {
+                decision = 'render-avif'
+            }
         }
+        if (decision !== 'render-avif') {
+            avifStandIn = decision !== 'stored-final'
+            options.format = OutputFormat.WEBP
+            imageKey = webpSiblingKey
+            variantStat = webpStat
+            ctx.tag({imageKey})
+        }
+        ctx.tag({avif_stand_in: decision})
     }
     if (variantStat.exists) {
         const headSignal = storeSignal()
@@ -642,6 +692,8 @@ async function handleProxy(ctx: KoaContext) {
         // The validator names the stored bytes, so a client holding a copy the
         // repair replaced presents a different one and is not told to keep it
         ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantSize))
+        // a 304 for the WebP stand-in renews it for the stand-in's lifetime only
+        if (avifStandIn) { ctx.set('Cache-Control', AVIF_STAND_IN_CACHE_CONTROL) }
         // a put-off repair is never confirmed: the client's copy may be the High
         // profile bytes a later request replaces
         if (ctx.fresh && !shouldBypassCache && !substitution && !repairDeferred) {
