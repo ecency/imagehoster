@@ -13,7 +13,7 @@ import {proxyStore, uploadStore} from './../src/common'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
 import {encoderProbe, isStillWebp} from './../src/proxy'
 import {AVIF_STAND_IN_CACHE_CONTROL} from './../src/served-image'
-import {base58Enc, storeRemove, storeWrite} from './../src/utils'
+import {base58Enc, getImageKey, OutputFormat, ScalingMode, storeRemove, storeWrite} from './../src/utils'
 import {makeAnimatedGif} from './animated-gif-fixture'
 
 const deferred = () => {
@@ -186,6 +186,35 @@ describe('WebP first for AVIF clients', function() {
         assert.strictEqual(res.headers['etag'], first.headers['etag'])
     })
 
+    it('gives back the render allowance an AVIF upgrade took before it fell back', async function() {
+        this.timeout(30000)
+        const src = newSource()
+        const c = {'cf-connecting-ip': '198.51.100.30'}
+        assert.strictEqual((await get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, c)).headers['content-type'], 'image/webp')
+        const webpKey = getImageKey(origKeyOf(src), {width: 600, mode: ScalingMode.Fit, format: OutputFormat.WEBP} as any)
+        const release = await occupyEncoder()
+        const probe = encoderProbe.freeNow
+        // the slot looks free, and the stored WebP is invalidated meanwhile, so the
+        // second run renders the WebP again and reaches the guard itself
+        encoderProbe.freeNow = () => { void storeRemove(proxyStore, webpKey); return true }
+        try {
+            const answer = get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, c)
+            await new Promise((resolve) => setTimeout(resolve, 300))
+            encoderProbe.freeNow = probe
+            await release()
+            assert.strictEqual((await answer).statusCode, 200)
+        } finally {
+            encoderProbe.freeNow = probe
+            await release()
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100)) // holds settle after the response
+        // the allowance holds 600 plus three more sizes: the refused upgrade took none of it
+        for (const w of [320, 800, 1024]) {
+            const res = await get(url(src, `format=match&mode=fit&width=${w}`), AVIF_ACCEPT, c)
+            assert.strictEqual(res.statusCode, 200, `width ${w}`)
+        }
+    })
+
     it('never confirms the WebP copy once AVIF is stored: its ETag differs', async function() {
         this.timeout(20000)
         const variant = url(newSource(), 'format=match&mode=fit&width=600')
@@ -272,6 +301,38 @@ describe('WebP first for AVIF clients', function() {
         const again = await get(variant, AVIF_ACCEPT)
         assert.strictEqual(again.headers['content-type'], 'image/avif')
         assert.match(String(again.headers['cache-control']), /immutable/)
+        assert.strictEqual(fetches, before, 'no upstream fetch')
+    })
+
+    it('falls back to the stored WebP when the stored original is not an image', async function() {
+        this.timeout(20000)
+        const src = newSource()
+        const variant = url(src, 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        await storeWrite(proxyStore, origKeyOf(src), Buffer.from('not an image at all'))
+        const before = fetches
+        const again = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(again.statusCode, 200)
+        assert.strictEqual(again.headers['content-type'], 'image/webp')
+        assert.strictEqual(again.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+        assert.strictEqual(again.headers['etag'], first.headers['etag'])
+        assert.strictEqual(fetches, before, 'no upstream fetch')
+    })
+
+    it('falls back to the stored WebP when the stored original sniffs as JPEG but cannot be decoded', async function() {
+        this.timeout(20000)
+        const src = newSource()
+        const variant = url(src, 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        await storeWrite(proxyStore, origKeyOf(src), Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(40)]))
+        const before = fetches
+        const started = Date.now()
+        const again = await get(variant, AVIF_ACCEPT)
+        // answered at once, not after the metadata retry walks the public mirrors
+        assert.ok(Date.now() - started < 400, `took ${Date.now() - started}ms`)
+        assert.strictEqual(again.statusCode, 200)
+        assert.strictEqual(again.headers['content-type'], 'image/webp')
+        assert.strictEqual(again.headers['etag'], first.headers['etag'])
         assert.strictEqual(fetches, before, 'no upstream fetch')
     })
 

@@ -368,7 +368,15 @@ export async function proxyHandler(ctx: KoaContext) {
         } catch (err) {
             if (!(err instanceof AvifUpgradeFallback)) { throw err }
             ctx.tag({avif_upgrade: err.reason})
-            ;(ctx.state as UpgradeState).avifUpgradeFallback = true
+            // a guard slot the upgrade took is given back now: the second run may
+            // take its own (when the stored WebP went missing meanwhile), and only
+            // the hold left in ctx.state is settled below
+            const first = (ctx.state as GuardState).variantGuard
+            if (first) {
+                (ctx.state as GuardState).variantGuard = undefined
+                void first.hold.then((r) => settleReservation(ctx, r, false, first.legacy))
+            }
+            (ctx.state as UpgradeState).avifUpgradeFallback = true
             await handleProxy(ctx)
         }
     } finally {
@@ -998,6 +1006,7 @@ async function handleProxy(ctx: KoaContext) {
             throw new APIError({ cause: err, code: APIError.Code.InvalidImage, info: { url: urlString, key: imageKey,
                     metadata: 'fallback-failed' } })
         }
+        if (avifUpgrade && !(metadata.width && metadata.height)) { throw new AvifUpgradeFallback('original has no size') }
         APIError.assert(metadata.width && metadata.height, APIError.Code.InvalidImage)
 
         // Animated sources (GIF, animated WebP, APNG) are re-rendered by a path of
@@ -1131,6 +1140,8 @@ async function handleProxy(ctx: KoaContext) {
                     ctx.log.debug({ urlString, imageKey }, 'encode abandoned, client gone')
                     throw err
                 }
+                // the stored WebP answers a failed upgrade: no failure report, no recovery
+                if (avifUpgrade) { throw new AvifUpgradeFallback('encode failed') }
                 ctx.log.error({ err, urlString, imageKey }, 'sharp.toBuffer() failed')
                 captureImageFailure('sharp_tobuffer_failed', ctx, { urlString, imageKey, origIsUpload, origFromCache, error: String(err) })
                 if (options.blur) {
