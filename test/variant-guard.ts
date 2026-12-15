@@ -290,14 +290,16 @@ describe('variant guard', function() {
 
         it('counts what is rendered: varying Accept on one query cannot exceed the cap', async function() {
             const src = newSource()
-            let renders = 0
+            // a render is a new validator: a stored WebP answering an AVIF request whose
+            // upgrade the guard refused (#94) re-serves a render and carries its ETag
+            const renders = new Set<string>()
             // WebP first: an AVIF client asking first would get the WebP render (#94)
             // and this walk would only re-read it; see the next test for that order
             for (const accept of [WEBP_ONLY, AVIF_WEBP, LEGACY_ONLY]) {
                 for (const w of [320, 600, 800, 1024]) {
                     const res = await get(url(src, variant('match', w)), {accept})
                     if (res.statusCode === 200) {
-                        renders++
+                        renders.add(String(res.headers.etag))
                         continue
                     }
                     assert.strictEqual(res.statusCode, 302, `${accept} width ${w}`)
@@ -308,7 +310,7 @@ describe('variant guard', function() {
                     assert.match(String(target.headers['cache-control']), /immutable/)
                 }
             }
-            assert.strictEqual(renders, 4 + EXTRA_KINDS)
+            assert.strictEqual(renders.size, 4 + EXTRA_KINDS)
         })
 
         it('counts the WebP an AVIF client is answered with against the same allowance', async function() {

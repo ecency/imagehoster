@@ -25,8 +25,8 @@ import {
 import {APIError} from './error'
 import {serveOrBuildFallbackImage} from './fallback'
 import {
-    AVIF_STAND_IN_CACHE_CONTROL, busyImage, cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, passthroughImage, Provenance,
-    realImage, ServedImage, storeImage, worstOf,
+    avifStandInImage, busyImage, cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, passthroughImage, Provenance,
+    isRealImage, realImage, ServedImage, storeImage, worstOf,
 } from './served-image'
 import {renderAnimatedVariant} from './animated'
 import {clientGoneSignal, encodeLimitStats, encodeNeedsSlot, isEncodeAborted, isEncodeShed, runEncode} from './encode-limit'
@@ -289,10 +289,11 @@ interface GuardState {
     variantGuard?: {hold: Promise<Reservation | undefined>, stored: boolean, legacy: boolean}
 }
 
-/**
- * The /p/ route. A variant-guard hold taken during the request is settled here
- * whatever way the request ends (stored, served unstored, thrown).
- */
+interface UpgradeState {
+    /** set when the AVIF upgrade gave up: the second run serves the stored WebP */
+    avifUpgradeFallback?: boolean
+}
+
 /**
  * Whether a request that negotiated AVIF, with no AVIF variant stored, is to be
  * answered with the WebP variant (#94). AVIF is the costliest encode we run, and
@@ -335,19 +336,20 @@ export function isStillWebp(head: Buffer): boolean {
     return (head[20] & 0x02) === 0
 }
 
-/** The first bytes of a stored blob, or undefined when it cannot be read in time. */
-async function storedHead(store: AbstractBlobStore, key: string, signal: AbortSignal): Promise<Buffer | undefined> {
-    const input = store.createReadStream({key, signal} as any)
-    try {
-        const {head, stream} = await streamHeadBounded(input, 64, signal)
-        const s = stream as any
-        if (s.destroy) { s.destroy() }
-        if ((input as any).destroy) { (input as any).destroy() }
-        return head
-    } catch (_err) {
-        return undefined
-    }
+/**
+ * The AVIF upgrade of a size whose WebP is stored (#94) is optional: whenever it
+ * cannot finish from what is at hand (refused by the variant guard, original not
+ * stored or unreadable, encoder taken meanwhile, render not real), the request is
+ * answered with the stored WebP instead, never with a fetch, a placeholder, a
+ * wait for an encode slot or a 429. Thrown before anything is sent;
+ * proxyHandler runs the request again in stand-in mode.
+ */
+class AvifUpgradeFallback extends Error {
+    constructor(readonly reason: string) { super(`AVIF upgrade not done: ${reason}`) }
 }
+
+/** Seam for tests: whether the AVIF upgrade may start, see encoderFreeNow. */
+export const encoderProbe = {freeNow: () => encoderFreeNow()}
 
 /** An encode slot is free in this worker right now, with nobody waiting for one. */
 function encoderFreeNow(): boolean {
@@ -355,9 +357,20 @@ function encoderFreeNow(): boolean {
     return queued === 0 && active < limit
 }
 
+/**
+ * The /p/ route. A variant-guard hold taken during the request is settled here
+ * whatever way the request ends (stored, served unstored, thrown).
+ */
 export async function proxyHandler(ctx: KoaContext) {
     try {
-        await handleProxy(ctx)
+        try {
+            await handleProxy(ctx)
+        } catch (err) {
+            if (!(err instanceof AvifUpgradeFallback)) { throw err }
+            ctx.tag({avif_upgrade: err.reason})
+            ;(ctx.state as UpgradeState).avifUpgradeFallback = true
+            await handleProxy(ctx)
+        }
     } finally {
         const vg = (ctx.state as GuardState).variantGuard
         // the hold may resolve only now on a slow ledger; `stored` is final by then
@@ -605,30 +618,49 @@ async function handleProxy(ctx: KoaContext) {
         || (!usesUploadStore && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original'))
         || (!!retentionStore && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original'))
     let avifStandIn = false
+    let avifUpgrade = false
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
         negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
     })) {
         const webpStat = await storeStatBounded(proxyStore, webpSiblingKey, storeSignal(), ctx.log, 'variant')
         let decision: 'render-webp' | 'stored-webp' | 'stored-final' | 'render-avif' = 'render-webp'
+        // the stored WebP is read once: its head decides, and the same stream
+        // answers the request when it is the answer
+        let sibling: {head: Buffer, stream: NodeJS.ReadableStream} | undefined
+        let siblingInput: NodeJS.ReadableStream | undefined
         if (webpStat.exists) {
             decision = 'stored-webp'
-            const head = await storedHead(proxyStore, webpSiblingKey, storeSignal())
-            if (head && !isStillWebp(head)) {
+            const headSignal = storeSignal()
+            siblingInput = proxyStore.createReadStream({ key: webpSiblingKey, signal: headSignal } as any)
+            try {
+                sibling = await streamHeadBounded(siblingInput, 16384, headSignal)
+            } catch (err) {
+                ctx.log.warn({ err: (err as Error).message, imageKey: webpSiblingKey }, 'stored WebP read failed')
+            }
+            const upgradeGaveUp = !!(ctx.state as UpgradeState).avifUpgradeFallback
+            if (sibling && !isStillWebp(sibling.head)) {
                 decision = 'stored-final'
-            } else if (head && encoderFreeNow() && await originalAtHand()) {
+            } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow() && await originalAtHand()) {
                 decision = 'render-avif'
             }
         }
-        if (decision !== 'render-avif') {
+        if (decision === 'render-avif') {
+            avifUpgrade = true
+            const s = sibling && sibling.stream as any
+            if (s && s.destroy) { s.destroy() }
+            if (siblingInput && (siblingInput as any).destroy) { (siblingInput as any).destroy() }
+        } else {
             avifStandIn = decision !== 'stored-final'
             options.format = OutputFormat.WEBP
             imageKey = webpSiblingKey
             variantStat = webpStat
+            cachedVariant = sibling
+            cachedInput = sibling ? siblingInput : undefined
             ctx.tag({imageKey})
         }
         ctx.tag({avif_stand_in: decision})
     }
-    if (variantStat.exists) {
+    if (variantStat.exists && !cachedVariant) {
         const headSignal = storeSignal()
         cachedInput = proxyStore.createReadStream({ key: imageKey, signal: headSignal } as any)
         try {
@@ -700,7 +732,7 @@ async function handleProxy(ctx: KoaContext) {
         // repair replaced presents a different one and is not told to keep it
         ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantSize))
         // a 304 for the WebP stand-in renews it for the stand-in's lifetime only
-        if (avifStandIn) { ctx.set('Cache-Control', AVIF_STAND_IN_CACHE_CONTROL) }
+        if (avifStandIn) { ctx.set('Cache-Control', cacheControlFor(avifStandInImage(head), IMMUTABLE_CACHE_CONTROL)) }
         // a put-off repair is never confirmed: the client's copy may be the High
         // profile bytes a later request replaces
         if (ctx.fresh && !shouldBypassCache && !substitution && !repairDeferred) {
@@ -730,14 +762,14 @@ async function handleProxy(ctx: KoaContext) {
             served = worstOf(converted.image, substitution)
             servedType = converted.contentType
         } else {
-            served = worstOf(realImage(stream), substitution)
+            served = worstOf(avifStandIn ? avifStandInImage(stream) : realImage(stream), substitution)
         }
         ctx.set('Content-Type', servedType)
         ctx.set('Vary', 'Accept')
         // A High profile AVIF served as stored stays out of every cache: an edge
         // refill (after a purge, or a first hit) would keep it a year
         ctx.set('Cache-Control', repairDeferred ? DEFERRED_CACHE_CONTROL
-            : cacheControlFor(served, avifStandIn ? AVIF_STAND_IN_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL))
+            : cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
         ctx.set('ETag', etagFor(served, imageKey, head, variantSize))
         ctx.body = served.bytes
         return
@@ -760,6 +792,7 @@ async function handleProxy(ctx: KoaContext) {
         skip: shouldBypassCache || !!substitution,
         legacy: isLegacy,
     })
+    if (avifUpgrade && guard.action !== 'allow') { throw new AvifUpgradeFallback('variant guard') }
     if (applyGuardDecision(ctx, guard)) {
         return
     }
@@ -815,6 +848,7 @@ async function handleProxy(ctx: KoaContext) {
                 throw new Error('Invalid stored content type: ' + contentType)
             }
         } catch (err) {
+            if (avifUpgrade) { throw new AvifUpgradeFallback('stored original unreadable') }
             ctx.tag({url: urlString})
             ctx.log.error({ err, urlString }, 'storeExist read / mimeMagic failed')
             const result = await fetchImageWithFallbacks(
@@ -842,6 +876,7 @@ async function handleProxy(ctx: KoaContext) {
             contentType = await mimeMagic(origin.bytes)
         }
     } else {
+        if (avifUpgrade) { throw new AvifUpgradeFallback('original not at hand') }
         ctx.tag({ store: 'fetch' })
 
         let res: NeedleResponse
@@ -911,6 +946,14 @@ async function handleProxy(ctx: KoaContext) {
     } else {
 
         let metadata: Metadata
+        if (avifUpgrade) {
+            // the retry below re-walks the mirrors; the upgrade never fetches
+            try {
+                await Sharp(origin.bytes, {failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS}).metadata()
+            } catch (_err) {
+                throw new AvifUpgradeFallback('stored original undecodable')
+            }
+        }
         try {
             const metaResult = await getSharpMetadataWithRetry(
                 origin.bytes,
@@ -1058,8 +1101,11 @@ async function handleProxy(ctx: KoaContext) {
         }
 
         try {
-            rendered = derive(origin, await runEncode(() => image.toBuffer(), options, clientGoneSignal(ctx), {shedWhenBusy: true}))
+            rendered = derive(origin, await runEncode(() => image.toBuffer(), options, clientGoneSignal(ctx),
+                // the AVIF upgrade never waits for a slot: the stored WebP answers instead
+                {shedWhenBusy: true, queueLimit: avifUpgrade ? 0 : undefined}))
         } catch (err) {
+            if (isEncodeShed(err) && avifUpgrade) { throw new AvifUpgradeFallback('encoder busy') }
             if (isEncodeShed(err)) {
                 // The encode queue is full: nothing ran. Answer at once rather than
                 // queue work the cache in front of us would time out on.
@@ -1123,6 +1169,7 @@ async function handleProxy(ctx: KoaContext) {
         }
         } // end still Sharp pipeline
 
+        if (avifUpgrade && !isRealImage(rendered)) { throw new AvifUpgradeFallback(`render ${rendered.kind}`) }
         // Legacy requests are never persisted (open proxy, see legacy-proxy.ts).
         // Everything else is decided by the value: storeImage writes a real render
         // and refuses a placeholder or a passthrough, whichever branch produced it.
@@ -1141,6 +1188,10 @@ async function handleProxy(ctx: KoaContext) {
 
     }
 
+    // Stored above as the real WebP variant; this request negotiated AVIF, so it
+    // goes out as the short-lived stand-in (#94)
+    if (avifStandIn && isRealImage(rendered)) { rendered = avifStandInImage(rendered.bytes) }
+
     // The headers are a function of the value, not of a flag beside it
     ctx.set('Content-Type', contentType)
     // Vary on Accept header for proper content negotiation caching
@@ -1148,7 +1199,7 @@ async function handleProxy(ctx: KoaContext) {
     if (isFallbackImage(rendered)) {
         ctx.log.error({ finalUrl: urlString, reason: rendered.reason }, 'Responding with default image')
     }
-    ctx.set('Cache-Control', cacheControlFor(rendered, avifStandIn ? AVIF_STAND_IN_CACHE_CONTROL : IMMUTABLE_CACHE_CONTROL))
+    ctx.set('Cache-Control', cacheControlFor(rendered, IMMUTABLE_CACHE_CONTROL))
     ctx.set('ETag', etagFor(rendered, imageKey, rendered.bytes, rendered.bytes.length))
     ctx.body = rendered.bytes
 }

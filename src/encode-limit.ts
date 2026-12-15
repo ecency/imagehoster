@@ -298,7 +298,7 @@ export async function runEncode<T>(
     fn: () => Promise<T>,
     target: {width?: number, height?: number, blur?: boolean, animated?: boolean},
     signal: AbortSignal | undefined,
-    opts: {shedWhenBusy?: boolean} = {},
+    opts: {shedWhenBusy?: boolean, queueLimit?: number} = {},
 ): Promise<T> {
     // Check for a client that already left before either path. withEncodeSlot
     // does this when it queues, but the bypass calls fn() directly — without this
@@ -306,7 +306,7 @@ export async function runEncode<T>(
     // result nobody will read, which the gated path already avoids.
     if (signal && signal.aborted) { throw abortedError() }
     if (!encodeNeedsSlot(target)) { return fn() }
-    return withEncodeSlot(fn, signal, {shedAt: opts.shedWhenBusy ? MAX_QUEUED_ENCODES : undefined})
+    return withEncodeSlot(fn, signal, {shedAt: opts.shedWhenBusy ? (opts.queueLimit ?? MAX_QUEUED_ENCODES) : undefined})
 }
 
 /**

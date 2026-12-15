@@ -11,7 +11,7 @@ import multihash from 'multihashes'
 import {app} from './../src/app'
 import {proxyStore, uploadStore} from './../src/common'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
-import {isStillWebp} from './../src/proxy'
+import {encoderProbe, isStillWebp} from './../src/proxy'
 import {AVIF_STAND_IN_CACHE_CONTROL} from './../src/served-image'
 import {base58Enc, storeRemove, storeWrite} from './../src/utils'
 import {makeAnimatedGif} from './animated-gif-fixture'
@@ -42,13 +42,16 @@ const WEBP_ACCEPT = 'image/webp,image/apng,image/*,*/*;q=0.8'
 describe('WebP first for AVIF clients', function() {
     const server = http.createServer(app.callback())
     let jpeg: Buffer
+    let webpSource: Buffer
     let fetches = 0
     const gif = makeAnimatedGif({width: 200, height: 150, frames: 8, noisy: true})
     const imageServer = http.createServer((req, res) => {
         fetches++
-        const isGif = (req.url || '').endsWith('.gif')
-        res.writeHead(200, {'content-type': isGif ? 'image/gif' : 'image/jpeg'})
-        res.end(isGif ? gif : jpeg)
+        const u = req.url || ''
+        if (u.endsWith('.gif')) { res.writeHead(200, {'content-type': 'image/gif'}); res.end(gif); return }
+        if (u.endsWith('.webp')) { res.writeHead(200, {'content-type': 'image/webp'}); res.end(webpSource); return }
+        res.writeHead(200, {'content-type': 'image/jpeg'})
+        res.end(jpeg)
     })
     const origKeyOf = (src: string) => 'U' + multihash.toB58String(multihash.encode(createHash('sha1').update(src).digest(), 'sha1'))
     let port = 0
@@ -63,6 +66,8 @@ describe('WebP first for AVIF clients', function() {
     before(async function() {
         jpeg = await sharp({create: {width: 1600, height: 1000, channels: 3, background: {r: 200, g: 90, b: 40}}})
             .jpeg().toBuffer()
+        webpSource = await sharp({create: {width: 1600, height: 1000, channels: 3, background: {r: 60, g: 160, b: 90}}})
+            .webp().toBuffer()
         await new Promise<void>((resolve) => server.listen(0, 'localhost', resolve))
         await new Promise<void>((resolve) => imageServer.listen(0, 'localhost', resolve))
         port = (server.address() as AddressInfo).port
@@ -115,6 +120,70 @@ describe('WebP first for AVIF clients', function() {
         assert.strictEqual(busy.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
         assert.ok(Buffer.compare(busy.body, first.body) === 0, 'the stored WebP bytes')
         assert.strictEqual(busy.headers['etag'], first.headers['etag'])
+    })
+
+    it('reads the stored WebP once when it answers a repeat request', async function() {
+        this.timeout(20000)
+        const variant = url(newSource(), 'format=match&mode=fit&width=600')
+        assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/webp')
+        const store = proxyStore as any
+        const original = store.createReadStream
+        let reads = 0
+        store.createReadStream = function(...args: any[]) { reads++; return original.apply(this, args) }
+        const release = await occupyEncoder()
+        let res: any
+        try {
+            res = await get(variant, AVIF_ACCEPT)
+        } finally {
+            store.createReadStream = original
+            await release()
+        }
+        assert.strictEqual(res.headers['content-type'], 'image/webp')
+        assert.strictEqual(reads, 1, 'one read of the stored WebP')
+    })
+
+    it('falls back to the stored WebP when the encoder fills up between the check and the AVIF encode', async function() {
+        this.timeout(20000)
+        // a WebP original: the busy path has no unresized stand-in for it, only a 503
+        const variant = url(newSource('webp'), 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(first.headers['content-type'], 'image/webp')
+        const release = await occupyEncoder()
+        const probe = encoderProbe.freeNow
+        encoderProbe.freeNow = () => true // the slot looked free when checked
+        let res: any
+        try {
+            const answer = get(variant, AVIF_ACCEPT)
+            res = await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve('queued'), 3000))])
+            assert.notStrictEqual(res, 'queued', 'the upgrade waited for an encode slot')
+        } finally {
+            encoderProbe.freeNow = probe
+            await release()
+        }
+        assert.strictEqual(res.statusCode, 200)
+        assert.strictEqual(res.headers['content-type'], 'image/webp')
+        assert.strictEqual(res.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+        assert.strictEqual(res.headers['etag'], first.headers['etag'])
+    })
+
+    it('falls back to the stored WebP when the visitor render allowance refuses the AVIF upgrade', async function() {
+        this.timeout(30000)
+        const src = newSource()
+        const a = {'cf-connecting-ip': '198.51.100.10'}
+        const b = {'cf-connecting-ip': '198.51.100.11'}
+        const first = await get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, a)
+        assert.strictEqual(first.headers['content-type'], 'image/webp')
+        // visitor b uses up its allowance on other sizes and kinds
+        for (const q of ['format=match&mode=fit&width=320', 'format=match&mode=fit&width=800',
+            'format=match&mode=fit&width=1024', 'format=match&mode=fit&width=1280',
+            'format=jpeg&mode=fit&width=640', 'format=png&mode=fit&width=640']) {
+            assert.strictEqual((await get(url(src, q), AVIF_ACCEPT, b)).statusCode, 200, q)
+        }
+        const res = await get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, b)
+        assert.strictEqual(res.statusCode, 200)
+        assert.strictEqual(res.headers['content-type'], 'image/webp')
+        assert.strictEqual(res.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+        assert.strictEqual(res.headers['etag'], first.headers['etag'])
     })
 
     it('never confirms the WebP copy once AVIF is stored: its ETag differs', async function() {
