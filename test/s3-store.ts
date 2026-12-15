@@ -212,6 +212,23 @@ describe('S3BlobStore', function() {
             assert.equal(bodyDestroyed, true, 'the late body must be released')
             assert.equal(erred, undefined, 'and nothing must be written into the destroyed stream')
         })
+
+        it('releases the GET body when the consumer stops reading part way (a head sniff)', async function() {
+            let bodyDestroyed = false
+            const {Readable} = require('stream')
+            const body = new Readable({read() { /* never ends on its own, like an open socket */ }})
+            body.push(Buffer.alloc(64 * 1024, 1))
+            const origDestroy = body.destroy.bind(body)
+            body.destroy = (...a: any[]) => { bodyDestroyed = true; return origDestroy(...a) }
+            const client: any = { send: async () => ({Body: body}) }
+            const store = new S3BlobStore({ client, bucket: 'b' })
+            const rs = store.createReadStream({key: 'k'})
+            await new Promise((resolve) => rs.once('readable', resolve))
+            rs.read(64)
+            rs.destroy() // the reader has what it needed
+            await new Promise((r) => setTimeout(r, 20))
+            assert.equal(bodyDestroyed, true, 'the S3 body (and its connection) must be released')
+        })
     })
 
     describe('abort signals', function() {

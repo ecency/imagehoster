@@ -25,11 +25,11 @@ import {
 import {APIError} from './error'
 import {serveOrBuildFallbackImage} from './fallback'
 import {
-    busyImage, cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, passthroughImage, Provenance,
-    realImage, ServedImage, storeImage, worstOf,
+    avifStandInImage, busyImage, cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, passthroughImage, Provenance,
+    isRealImage, realImage, ServedImage, storeImage, worstOf,
 } from './served-image'
 import {renderAnimatedVariant} from './animated'
-import {clientGoneSignal, isEncodeAborted, isEncodeShed, runEncode} from './encode-limit'
+import {clientGoneSignal, encodeLimitStats, encodeNeedsSlot, isEncodeAborted, isEncodeShed, runEncode} from './encode-limit'
 import {fetchImageWithFallbacks} from './fetch-image'
 import {captureImageFailure} from './sentry'
 import {applyGuardDecision, checkVariantWalk, formatQueryValue, Reservation, settleReservation} from './variant-guard'
@@ -289,13 +289,96 @@ interface GuardState {
     variantGuard?: {hold: Promise<Reservation | undefined>, stored: boolean, legacy: boolean}
 }
 
+interface UpgradeState {
+    /** set when the AVIF upgrade gave up: the second run serves the stored WebP */
+    avifUpgradeFallback?: boolean
+}
+
+/**
+ * Whether a request that negotiated AVIF, with no AVIF variant stored, is to be
+ * answered with the WebP variant (#94). AVIF is the costliest encode we run, and
+ * many variants are requested once and never again, so the AVIF is made only for
+ * a size asked for a second time (its WebP is then stored) with an encode slot
+ * free right now and the original at hand (never a second upstream fetch, which
+ * could end in a placeholder where a good WebP is stored). An animation, or a
+ * source passed through, stored under the WebP key is the final answer: its
+ * AVIF render would be the same bytes. Every client that takes AVIF decodes WebP, so the WebP body is
+ * safe under the AVIF cache key; it goes out with AVIF_STAND_IN_CACHE_CONTROL so
+ * a later request can replace it. Not for an explicit format (the client named
+ * it), a size below the encode gate (cheap either way), a blur placeholder, a
+ * legacy request (never stored), or an invalidate/ignorecache request (it asked
+ * for a fresh render of this variant).
+ */
+export function webpFirstForAvif(
+    input: {negotiated: boolean, options: ProxyOptions, bypassCache: boolean, legacy: boolean, takesWebp: boolean},
+): boolean {
+    const {negotiated, options, bypassCache, legacy, takesWebp} = input
+    // a legacy request is never stored, so it would never get past the WebP
+    if (!negotiated || bypassCache || legacy) { return false }
+    // the WebP is this client's answer, so it has to name WebP itself
+    if (!takesWebp) { return false }
+    if (options.format !== OutputFormat.AVIF) { return false }
+    // also false for a blur placeholder, which is never gated
+    return encodeNeedsSlot(options)
+}
+
+/**
+ * Whether stored variant bytes are a still WebP, read from the first 21 bytes:
+ * RIFF....WEBP, then either a simple VP8/VP8L stream or a VP8X header whose
+ * flags byte (offset 20) does not set the animation bit. Anything else (an
+ * animated WebP, or a source passed through under the WebP key, such as a GIF)
+ * is not, and nothing shorter can be told apart.
+ */
+export function isStillWebp(head: Buffer): boolean {
+    if (head.length < 21) { return false }
+    if (head.toString('latin1', 0, 4) !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WEBP') { return false }
+    if (head.toString('latin1', 12, 16) !== 'VP8X') { return true }
+    return (head[20] & 0x02) === 0
+}
+
+/**
+ * The AVIF upgrade of a size whose WebP is stored (#94) is optional: whenever it
+ * cannot finish from what is at hand (refused by the variant guard, original not
+ * stored or unreadable, encoder taken meanwhile, render not real), the request is
+ * answered with the stored WebP instead, never with a fetch, a placeholder, a
+ * wait for an encode slot or a 429. Thrown before anything is sent;
+ * proxyHandler runs the request again in stand-in mode.
+ */
+class AvifUpgradeFallback extends Error {
+    constructor(readonly reason: string) { super(`AVIF upgrade not done: ${reason}`) }
+}
+
+/** Seam for tests: whether the AVIF upgrade may start, see encoderFreeNow. */
+export const encoderProbe = {freeNow: () => encoderFreeNow()}
+
+/** An encode slot is free in this worker right now, with nobody waiting for one. */
+function encoderFreeNow(): boolean {
+    const {active, queued, limit} = encodeLimitStats()
+    return queued === 0 && active < limit
+}
+
 /**
  * The /p/ route. A variant-guard hold taken during the request is settled here
  * whatever way the request ends (stored, served unstored, thrown).
  */
 export async function proxyHandler(ctx: KoaContext) {
     try {
-        await handleProxy(ctx)
+        try {
+            await handleProxy(ctx)
+        } catch (err) {
+            if (!(err instanceof AvifUpgradeFallback)) { throw err }
+            ctx.tag({avif_upgrade: err.reason})
+            // a guard slot the upgrade took is given back now: the second run may
+            // take its own (when the stored WebP went missing meanwhile), and only
+            // the hold left in ctx.state is settled below
+            const first = (ctx.state as GuardState).variantGuard
+            if (first) {
+                (ctx.state as GuardState).variantGuard = undefined
+                void first.hold.then((r) => settleReservation(ctx, r, false, first.legacy))
+            }
+            (ctx.state as UpgradeState).avifUpgradeFallback = true
+            await handleProxy(ctx)
+        }
     } finally {
         const vg = (ctx.state as GuardState).variantGuard
         // the hold may resolve only now on a slow ledger; `stored` is final by then
@@ -487,7 +570,11 @@ async function handleProxy(ctx: KoaContext) {
             multihash.encode(urlHash, 'sha1')
         )
     }
-    const imageKey = getImageKey(origKey, options)
+    let imageKey = getImageKey(origKey, options)
+    const negotiated = ctx.query['format'] === undefined || ctx.query['format'] === 'match'
+    // the WebP an AVIF client may have been answered with (#94)
+    const webpSiblingKey = negotiated && options.format === OutputFormat.AVIF
+        ? getImageKey(origKey, {...options, format: OutputFormat.WEBP}) : undefined
     // No validator yet: a real variant's ETag is derived from its stored bytes
     // (see realEtag), so it is set once those are in hand, on a hit or a render
     ctx.tag({imageKey})
@@ -500,6 +587,9 @@ async function handleProxy(ctx: KoaContext) {
             await storeRemove(proxyStore, imageKey)
             ctx.log.debug({ imageKey }, 'removed resized imageKey due to invalidate')
         } catch (_e) { /* may not exist */ }
+        if (webpSiblingKey) {
+            try { await storeRemove(proxyStore, webpSiblingKey) } catch (_e) { /* may not exist */ }
+        }
         if (!usesUploadStore) {
             try {
                 await storeRemove(origStore, origKey)
@@ -524,9 +614,61 @@ async function handleProxy(ctx: KoaContext) {
     // the store's own stream, kept so a branch that abandons the hit (304, repair)
     // can release the file handle rather than leave an unconsumed pipe behind
     let cachedInput: NodeJS.ReadableStream | undefined
-    const variantStat = (!options.ignorecache && !options.invalidate)
+    let variantStat: {exists: boolean, size?: number} = (!options.ignorecache && !options.invalidate)
         ? await storeStatBounded(proxyStore, imageKey, storeSignal(), ctx.log, 'variant') : {exists: false}
-    if (variantStat.exists) {
+    // WebP first (#94): a negotiated AVIF variant that is not stored is answered
+    // with the WebP variant, rendered now if need be, short-lived, so the AVIF
+    // encode is spent only on sizes that are asked for again. See webpFirstForAvif.
+    // the render path reads the original from these stores, in this order, before
+    // it would fetch upstream (see "check if we have the original" below)
+    const originalAtHand = async () =>
+        await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original')
+        || (!usesUploadStore && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original'))
+        || (!!retentionStore && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original'))
+    let avifStandIn = false
+    let avifUpgrade = false
+    if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
+        negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
+    })) {
+        const webpStat = await storeStatBounded(proxyStore, webpSiblingKey, storeSignal(), ctx.log, 'variant')
+        let decision: 'render-webp' | 'stored-webp' | 'stored-final' | 'render-avif' = 'render-webp'
+        // the stored WebP is read once: its head decides, and the same stream
+        // answers the request when it is the answer
+        let sibling: {head: Buffer, stream: NodeJS.ReadableStream} | undefined
+        let siblingInput: NodeJS.ReadableStream | undefined
+        if (webpStat.exists) {
+            decision = 'stored-webp'
+            const headSignal = storeSignal()
+            siblingInput = proxyStore.createReadStream({ key: webpSiblingKey, signal: headSignal } as any)
+            try {
+                sibling = await streamHeadBounded(siblingInput, 16384, headSignal)
+            } catch (err) {
+                ctx.log.warn({ err: (err as Error).message, imageKey: webpSiblingKey }, 'stored WebP read failed')
+            }
+            const upgradeGaveUp = !!(ctx.state as UpgradeState).avifUpgradeFallback
+            if (sibling && !isStillWebp(sibling.head)) {
+                decision = 'stored-final'
+            } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow() && await originalAtHand()) {
+                decision = 'render-avif'
+            }
+        }
+        if (decision === 'render-avif') {
+            avifUpgrade = true
+            const s = sibling && sibling.stream as any
+            if (s && s.destroy) { s.destroy() }
+            if (siblingInput && (siblingInput as any).destroy) { (siblingInput as any).destroy() }
+        } else {
+            avifStandIn = decision !== 'stored-final'
+            options.format = OutputFormat.WEBP
+            imageKey = webpSiblingKey
+            variantStat = webpStat
+            cachedVariant = sibling
+            cachedInput = sibling ? siblingInput : undefined
+            ctx.tag({imageKey})
+        }
+        ctx.tag({avif_stand_in: decision})
+    }
+    if (variantStat.exists && !cachedVariant) {
         const headSignal = storeSignal()
         cachedInput = proxyStore.createReadStream({ key: imageKey, signal: headSignal } as any)
         try {
@@ -597,6 +739,8 @@ async function handleProxy(ctx: KoaContext) {
         // The validator names the stored bytes, so a client holding a copy the
         // repair replaced presents a different one and is not told to keep it
         ctx.set('ETag', etagFor(realImage(head), imageKey, head, variantSize))
+        // a 304 for the WebP stand-in renews it for the stand-in's lifetime only
+        if (avifStandIn) { ctx.set('Cache-Control', cacheControlFor(avifStandInImage(head), IMMUTABLE_CACHE_CONTROL)) }
         // a put-off repair is never confirmed: the client's copy may be the High
         // profile bytes a later request replaces
         if (ctx.fresh && !shouldBypassCache && !substitution && !repairDeferred) {
@@ -626,13 +770,14 @@ async function handleProxy(ctx: KoaContext) {
             served = worstOf(converted.image, substitution)
             servedType = converted.contentType
         } else {
-            served = worstOf(realImage(stream), substitution)
+            served = worstOf(avifStandIn ? avifStandInImage(stream) : realImage(stream), substitution)
         }
         ctx.set('Content-Type', servedType)
         ctx.set('Vary', 'Accept')
         // A High profile AVIF served as stored stays out of every cache: an edge
         // refill (after a purge, or a first hit) would keep it a year
-        ctx.set('Cache-Control', repairDeferred ? DEFERRED_CACHE_CONTROL : cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
+        ctx.set('Cache-Control', repairDeferred ? DEFERRED_CACHE_CONTROL
+            : cacheControlFor(served, IMMUTABLE_CACHE_CONTROL))
         ctx.set('ETag', etagFor(served, imageKey, head, variantSize))
         ctx.body = served.bytes
         return
@@ -655,6 +800,7 @@ async function handleProxy(ctx: KoaContext) {
         skip: shouldBypassCache || !!substitution,
         legacy: isLegacy,
     })
+    if (avifUpgrade && guard.action !== 'allow') { throw new AvifUpgradeFallback('variant guard') }
     if (applyGuardDecision(ctx, guard)) {
         return
     }
@@ -710,6 +856,7 @@ async function handleProxy(ctx: KoaContext) {
                 throw new Error('Invalid stored content type: ' + contentType)
             }
         } catch (err) {
+            if (avifUpgrade) { throw new AvifUpgradeFallback('stored original unreadable') }
             ctx.tag({url: urlString})
             ctx.log.error({ err, urlString }, 'storeExist read / mimeMagic failed')
             const result = await fetchImageWithFallbacks(
@@ -737,6 +884,7 @@ async function handleProxy(ctx: KoaContext) {
             contentType = await mimeMagic(origin.bytes)
         }
     } else {
+        if (avifUpgrade) { throw new AvifUpgradeFallback('original not at hand') }
         ctx.tag({ store: 'fetch' })
 
         let res: NeedleResponse
@@ -806,6 +954,14 @@ async function handleProxy(ctx: KoaContext) {
     } else {
 
         let metadata: Metadata
+        if (avifUpgrade) {
+            // the retry below re-walks the mirrors; the upgrade never fetches
+            try {
+                await Sharp(origin.bytes, {failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS}).metadata()
+            } catch (_err) {
+                throw new AvifUpgradeFallback('stored original undecodable')
+            }
+        }
         try {
             const metaResult = await getSharpMetadataWithRetry(
                 origin.bytes,
@@ -850,6 +1006,7 @@ async function handleProxy(ctx: KoaContext) {
             throw new APIError({ cause: err, code: APIError.Code.InvalidImage, info: { url: urlString, key: imageKey,
                     metadata: 'fallback-failed' } })
         }
+        if (avifUpgrade && !(metadata.width && metadata.height)) { throw new AvifUpgradeFallback('original has no size') }
         APIError.assert(metadata.width && metadata.height, APIError.Code.InvalidImage)
 
         // Animated sources (GIF, animated WebP, APNG) are re-rendered by a path of
@@ -953,8 +1110,11 @@ async function handleProxy(ctx: KoaContext) {
         }
 
         try {
-            rendered = derive(origin, await runEncode(() => image.toBuffer(), options, clientGoneSignal(ctx), {shedWhenBusy: true}))
+            rendered = derive(origin, await runEncode(() => image.toBuffer(), options, clientGoneSignal(ctx),
+                // the AVIF upgrade never waits for a slot: the stored WebP answers instead
+                {shedWhenBusy: true, queueLimit: avifUpgrade ? 0 : undefined}))
         } catch (err) {
+            if (isEncodeShed(err) && avifUpgrade) { throw new AvifUpgradeFallback('encoder busy') }
             if (isEncodeShed(err)) {
                 // The encode queue is full: nothing ran. Answer at once rather than
                 // queue work the cache in front of us would time out on.
@@ -980,6 +1140,8 @@ async function handleProxy(ctx: KoaContext) {
                     ctx.log.debug({ urlString, imageKey }, 'encode abandoned, client gone')
                     throw err
                 }
+                // the stored WebP answers a failed upgrade: no failure report, no recovery
+                if (avifUpgrade) { throw new AvifUpgradeFallback('encode failed') }
                 ctx.log.error({ err, urlString, imageKey }, 'sharp.toBuffer() failed')
                 captureImageFailure('sharp_tobuffer_failed', ctx, { urlString, imageKey, origIsUpload, origFromCache, error: String(err) })
                 if (options.blur) {
@@ -1018,6 +1180,7 @@ async function handleProxy(ctx: KoaContext) {
         }
         } // end still Sharp pipeline
 
+        if (avifUpgrade && !isRealImage(rendered)) { throw new AvifUpgradeFallback(`render ${rendered.kind}`) }
         // Legacy requests are never persisted (open proxy, see legacy-proxy.ts).
         // Everything else is decided by the value: storeImage writes a real render
         // and refuses a placeholder or a passthrough, whichever branch produced it.
@@ -1035,6 +1198,10 @@ async function handleProxy(ctx: KoaContext) {
         }
 
     }
+
+    // Stored above as the real WebP variant; this request negotiated AVIF, so it
+    // goes out as the short-lived stand-in (#94)
+    if (avifStandIn && isRealImage(rendered)) { rendered = avifStandInImage(rendered.bytes) }
 
     // The headers are a function of the value, not of a flag beside it
     ctx.set('Content-Type', contentType)

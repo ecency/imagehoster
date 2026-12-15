@@ -18,7 +18,7 @@ import {storeWrite} from './utils'
  * the store helper refuses anything that is not real, so no call site needs to
  * remember the check.
  */
-export type Provenance = 'real' | 'fallback' | 'passthrough' | 'busy'
+export type Provenance = 'real' | 'fallback' | 'passthrough' | 'busy' | 'standin'
 
 export interface RealImage<T = Buffer> {
     readonly kind: 'real'
@@ -57,7 +57,18 @@ export interface BusyImage<T = Buffer> {
     readonly bytes: T
     readonly reason: string
 }
-export type ServedImage<T = Buffer> = RealImage<T> | FallbackImage<T> | PassthroughImage<T> | BusyImage<T>
+/**
+ * A real, stored WebP variant answering a request that negotiated AVIF while no
+ * AVIF variant is stored (#94). Its bytes and validator are the WebP variant's
+ * own, but it is not the answer the request's key settles on, so it is cached
+ * only for AVIF_STAND_IN_CACHE_CONTROL. Never written: the WebP is stored as the
+ * real image under its own key before it is served as this.
+ */
+export interface AvifStandInImage<T = Buffer> {
+    readonly kind: 'standin'
+    readonly bytes: T
+}
+export type ServedImage<T = Buffer> = RealImage<T> | FallbackImage<T> | PassthroughImage<T> | BusyImage<T> | AvifStandInImage<T>
 
 export function realImage<T>(bytes: T): RealImage<T> {
     return {kind: 'real', bytes}
@@ -73,6 +84,10 @@ export function passthroughImage<T>(bytes: T, reason: string): PassthroughImage<
 
 export function busyImage<T>(bytes: T, reason: string): BusyImage<T> {
     return {kind: 'busy', bytes, reason}
+}
+
+export function avifStandInImage<T>(bytes: T): AvifStandInImage<T> {
+    return {kind: 'standin', bytes}
 }
 export function isFallbackImage<T>(image: ServedImage<T>): image is FallbackImage<T> {
     return image.kind === 'fallback'
@@ -91,6 +106,7 @@ export function derive<T, U>(from: ServedImage<T>, bytes: U, reason?: string): S
         case 'fallback': return fallbackImage(bytes, reason || from.reason)
         case 'passthrough': return passthroughImage(bytes, reason || from.reason)
         case 'busy': return busyImage(bytes, reason || from.reason)
+        case 'standin': return avifStandInImage(bytes)
         default: return realImage(bytes)
     }
 }
@@ -121,12 +137,20 @@ export const PASSTHROUGH_CACHE_CONTROL = 'public,max-age=3600'
  * request's Accept header (see canServeUnresized).
  */
 export const BUSY_CACHE_CONTROL = 'public,max-age=60'
+/**
+ * A WebP render served to a client that negotiated AVIF, while that variant has
+ * no AVIF stored yet (see webpFirstForAvif in proxy.ts). Every client in the AVIF
+ * group decodes WebP, so the CDN may share it, but only briefly: once the AVIF is
+ * stored, the next request after this lifetime gets it. Never the variant's year.
+ */
+export const AVIF_STAND_IN_CACHE_CONTROL = 'public,max-age=600'
 
 export function cacheControlFor(image: {kind: Provenance}, realPolicy: string): string {
     switch (image.kind) {
         case 'fallback': return FALLBACK_CACHE_CONTROL
         case 'passthrough': return PASSTHROUGH_CACHE_CONTROL
         case 'busy': return BUSY_CACHE_CONTROL
+        case 'standin': return AVIF_STAND_IN_CACHE_CONTROL
         default: return realPolicy
     }
 }
@@ -190,6 +214,7 @@ export function etagFor(image: {kind: Provenance}, imageKey: string, head?: Buff
         case 'fallback': return fallbackEtag(imageKey)
         case 'passthrough': return passthroughEtag(imageKey)
         case 'busy': return busyEtag(imageKey)
+        // a stand-in is the stored WebP variant itself, so it validates as that
         default:
             if (!head || size === undefined) { throw new Error('a real variant needs its leading bytes and size for a validator') }
             return realEtag(imageKey, head, size)

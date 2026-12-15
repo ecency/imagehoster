@@ -72,20 +72,21 @@ print(s)" "$src?v=$1"; }
     else echo "  FAIL  $1: $got (want /$4/)"; fails=$((fails+1)); fi
   }
   echo "proxy, fresh width $w"
-  check "avif first " "$AV" "$u" '^200 image/avif '
+  # a fresh negotiated size answers AVIF clients with the short-lived WebP first (#94)
+  check "avif first " "$AV" "$u" '^200 image/webp .*cc=public,max-age=600'
   check "old next   " "$OLD" "$u" '^200 image/(png|jpeg) '
   check "webp next  " "$WB" "$u" '^200 image/webp '
-  check "avif again " "$AV" "$u" '^200 image/avif cf=HIT'
+  check "avif again " "$AV" "$u" '^200 image/(webp|avif) cf=HIT'
   check "explicit   " "$OLD" "https://$HOST/p/$p?format=avif&mode=fit&width=$w" '^200 image/avif '
   # a client-supplied tag for another group must never be cached (origin answers no-store).
   # On its own cold width: the checks above already warmed $u's groups at the edge.
   local u2="https://$HOST/p/$(tok "$run-b")?format=match&mode=fit&width=$w"
-  check "poison try " "$AV" "$u2&_acc=0" '^200 image/avif .*cc=(no-cache, )?no-store'
+  check "poison try " "$AV" "$u2&_acc=0" '^200 image/(webp|avif) .*cc=(no-cache, )?no-store'
   check "old after  " "$OLD" "$u2" '^200 image/(png|jpeg) '
   # a percent-encoded format is still negotiated, so it must be tagged too
   local pc; pc=$(tok "$run-c")
   check "encoded fmt" "$OLD" "https://$HOST/p/$pc?format=%6datch&mode=fit&width=$w" '^200 image/(png|jpeg) '
-  check "encoded avif" "$AV" "https://$HOST/p/$pc?format=%6datch&mode=fit&width=$w" '^200 image/avif '
+  check "encoded avif" "$AV" "https://$HOST/p/$pc?format=%6datch&mode=fit&width=$w" '^200 image/(webp|avif) '
   # a client naming AVIF only with parameters must never get the catch-all JPEG/PNG
   check "param avif" "image/avif;q=0.5" "https://$HOST/p/$pc?format=match&mode=fit&width=$w" '^200 image/avif .*cc=(no-cache, )?no-store'
   local loc
