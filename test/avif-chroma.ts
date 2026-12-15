@@ -146,7 +146,11 @@ describe('avif chroma', function() {
         this.slow(3000)
         this.timeout(15000)
         const source = `http://localhost:${ imagePort }/main-profile-${ Date.now() }.jpg`
-        const res = await needle('get', `http://localhost:${ port }/p/${ base58Enc(source) }?width=110&mode=fit`, null, {headers: AVIF_ACCEPT})
+        const variantUrl = `http://localhost:${ port }/p/${ base58Enc(source) }?width=110&mode=fit`
+        // the first AVIF request for a size answers WebP (#94); the second renders AVIF
+        const first = await needle('get', variantUrl, null, {headers: AVIF_ACCEPT})
+        assert.equal(first.headers['content-type'], 'image/webp')
+        const res = await needle('get', variantUrl, null, {headers: AVIF_ACCEPT})
         try {
             assert.equal(res.statusCode, 200)
             assert.equal(res.headers['content-type'], 'image/avif')

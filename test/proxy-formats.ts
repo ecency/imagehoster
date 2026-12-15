@@ -148,6 +148,9 @@ describe('proxy formats', function() {
         it(`should cache a matching _acc=${tag} tag like the untagged request`, async function() {
             this.slow(2000)
             this.timeout(10000)
+            // the first AVIF request for a size answers WebP, short-lived (#94):
+            // compare the settled variant
+            await tagged('', accept)
             const plain = await tagged('', accept)
             const res = await tagged(`&_acc=${tag}`, accept)
             assert.equal(res.statusCode, 200)

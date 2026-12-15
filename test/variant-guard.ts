@@ -291,7 +291,9 @@ describe('variant guard', function() {
         it('counts what is rendered: varying Accept on one query cannot exceed the cap', async function() {
             const src = newSource()
             let renders = 0
-            for (const accept of [AVIF_WEBP, WEBP_ONLY, LEGACY_ONLY]) {
+            // WebP first: an AVIF client asking first would get the WebP render (#94)
+            // and this walk would only re-read it; see the next test for that order
+            for (const accept of [WEBP_ONLY, AVIF_WEBP, LEGACY_ONLY]) {
                 for (const w of [320, 600, 800, 1024]) {
                     const res = await get(url(src, variant('match', w)), {accept})
                     if (res.statusCode === 200) {
@@ -307,6 +309,24 @@ describe('variant guard', function() {
                 }
             }
             assert.strictEqual(renders, 4 + EXTRA_KINDS)
+        })
+
+        it('counts the WebP an AVIF client is answered with against the same allowance', async function() {
+            const src = newSource()
+            const etags = new Set<string>()
+            for (const accept of [AVIF_WEBP, WEBP_ONLY]) {
+                for (const w of [320, 600, 800, 1024, 1280]) {
+                    const res = await get(url(src, variant('match', w)), {accept})
+                    assert.ok([200, 302, 429].includes(res.statusCode!), `${accept} width ${w}: ${res.statusCode}`)
+                    if (res.statusCode === 200) {
+                        assert.match(String(res.headers['content-type']), /webp/)
+                        etags.add(String(res.headers.etag))
+                    }
+                }
+            }
+            // the WebP client re-reads what the AVIF client was answered with: one render each
+            assert.ok(etags.size <= 4 + EXTRA_KINDS, `distinct renders ${etags.size}`)
+            assert.ok(etags.size >= 4)
         })
 
         it('gives a reader who filled the allowance one render of a new kind (post image after feed)', async function() {
@@ -358,11 +378,12 @@ describe('variant guard', function() {
                 for (const w of [320, 600, 800, 1024, 1280]) { queries.push(variant(f, w)) }
             }
             const responses = await Promise.all(queries.map((q) => get(url(src, q))))
-            // `match` negotiates to AVIF for this client, so it is the same render as format=avif
+            // `match` negotiates to AVIF for this client, and a first AVIF request is
+            // answered with the WebP render (#94), so it is the same render as format=webp
             const rendered = new Set<string>()
             responses.forEach((res, i) => {
                 assert.ok([200, 302, 429].includes(res.statusCode!), `${queries[i]}: ${res.statusCode}`)
-                if (res.statusCode === 200) { rendered.add(queries[i].replace('format=match', 'format=avif')) }
+                if (res.statusCode === 200) { rendered.add(queries[i].replace('format=match', 'format=webp')) }
             })
             assert.ok(rendered.size <= 4 + EXTRA_KINDS, `distinct renders ${rendered.size}`)
         })

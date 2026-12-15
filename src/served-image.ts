@@ -121,6 +121,13 @@ export const PASSTHROUGH_CACHE_CONTROL = 'public,max-age=3600'
  * request's Accept header (see canServeUnresized).
  */
 export const BUSY_CACHE_CONTROL = 'public,max-age=60'
+/**
+ * A WebP render served to a client that negotiated AVIF, while that variant has
+ * no AVIF stored yet (see webpFirstForAvif in proxy.ts). Every client in the AVIF
+ * group decodes WebP, so the CDN may share it, but only briefly: once the AVIF is
+ * stored, the next request after this lifetime gets it. Never the variant's year.
+ */
+export const AVIF_STAND_IN_CACHE_CONTROL = 'public,max-age=600'
 
 export function cacheControlFor(image: {kind: Provenance}, realPolicy: string): string {
     switch (image.kind) {
