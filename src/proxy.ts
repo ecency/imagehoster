@@ -309,11 +309,13 @@ interface GuardState {
  * for a fresh render of this variant).
  */
 export function webpFirstForAvif(
-    input: {negotiated: boolean, options: ProxyOptions, bypassCache: boolean, legacy: boolean},
+    input: {negotiated: boolean, options: ProxyOptions, bypassCache: boolean, legacy: boolean, takesWebp: boolean},
 ): boolean {
-    const {negotiated, options, bypassCache, legacy} = input
+    const {negotiated, options, bypassCache, legacy, takesWebp} = input
     // a legacy request is never stored, so it would never get past the WebP
     if (!negotiated || bypassCache || legacy) { return false }
+    // the WebP is this client's answer, so it has to name WebP itself
+    if (!takesWebp) { return false }
     if (options.format !== OutputFormat.AVIF) { return false }
     // also false for a blur placeholder, which is never gated
     return encodeNeedsSlot(options)
@@ -598,7 +600,7 @@ async function handleProxy(ctx: KoaContext) {
     // encode is spent only on sizes that are asked for again. See webpFirstForAvif.
     let avifStandIn = false
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
-        negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy,
+        negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
     })) {
         const webpStat = await storeStatBounded(proxyStore, webpSiblingKey, storeSignal(), ctx.log, 'variant')
         let decision: 'render-webp' | 'stored-webp' | 'stored-final' | 'render-avif' = 'render-webp'

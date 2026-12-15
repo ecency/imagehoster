@@ -40,6 +40,10 @@ export class S3BlobStore {
             }
             const body = res.Body as Readable
             body.on('error', (err) => passthrough.destroy(err))
+            // a reader that stops part way (a head sniff, an abandoned hit) destroys
+            // the passthrough; pipe() does not pass that back, so the body and its
+            // connection would stay open until the socket timeout
+            passthrough.once('close', () => { if (!body.destroyed) { body.destroy() } })
             body.pipe(passthrough)
         }).catch((err) => {
             passthrough.destroy(err)

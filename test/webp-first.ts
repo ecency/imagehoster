@@ -237,6 +237,18 @@ describe('WebP first for AVIF clients', function() {
         }
     })
 
+    it('never answers WebP to a client that takes AVIF but not WebP', async function() {
+        this.timeout(30000)
+        const avifOnly = 'image/avif,image/png,image/*;q=0.8'
+        const still = await get(url(newSource(), 'format=match&mode=fit&width=600'), avifOnly)
+        assert.strictEqual(still.headers['content-type'], 'image/avif')
+        // a WebP client stored an animated WebP under the WebP key first
+        const variant = url(newSource('gif'), 'format=match&mode=fit&width=600')
+        assert.strictEqual((await get(variant, WEBP_ACCEPT)).headers['content-type'], 'image/webp')
+        const anim = await get(variant, avifOnly)
+        assert.notStrictEqual(anim.headers['content-type'], 'image/webp')
+    })
+
     it('leaves clients without AVIF as they were', async function() {
         this.timeout(20000)
         const res = await get(url(newSource(), 'format=match&mode=fit&width=600'), WEBP_ACCEPT)
