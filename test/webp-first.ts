@@ -9,11 +9,11 @@ import {createHash} from 'crypto'
 import multihash from 'multihashes'
 
 import {app} from './../src/app'
-import {proxyStore} from './../src/common'
+import {proxyStore, uploadStore} from './../src/common'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
 import {isStillWebp} from './../src/proxy'
 import {AVIF_STAND_IN_CACHE_CONTROL} from './../src/served-image'
-import {base58Enc, storeRemove} from './../src/utils'
+import {base58Enc, storeRemove, storeWrite} from './../src/utils'
 import {makeAnimatedGif} from './animated-gif-fixture'
 
 const deferred = () => {
@@ -189,6 +189,20 @@ describe('WebP first for AVIF clients', function() {
         assert.strictEqual(again.headers['content-type'], 'image/webp')
         assert.strictEqual(again.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
         assert.strictEqual(again.headers['etag'], first.headers['etag'])
+        assert.strictEqual(fetches, before, 'no upstream fetch')
+    })
+
+    it('renders the AVIF from an archived original, which needs no upstream fetch', async function() {
+        this.timeout(20000)
+        const src = newSource()
+        const variant = url(src, 'format=match&mode=fit&width=600')
+        assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/webp')
+        await storeRemove(proxyStore, origKeyOf(src))
+        await storeWrite(uploadStore, origKeyOf(src), jpeg) // a rescued dead-origin original
+        const before = fetches
+        const again = await get(variant, AVIF_ACCEPT)
+        assert.strictEqual(again.headers['content-type'], 'image/avif')
+        assert.match(String(again.headers['cache-control']), /immutable/)
         assert.strictEqual(fetches, before, 'no upstream fetch')
     })
 

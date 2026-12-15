@@ -598,6 +598,12 @@ async function handleProxy(ctx: KoaContext) {
     // WebP first (#94): a negotiated AVIF variant that is not stored is answered
     // with the WebP variant, rendered now if need be, short-lived, so the AVIF
     // encode is spent only on sizes that are asked for again. See webpFirstForAvif.
+    // the render path reads the original from these stores, in this order, before
+    // it would fetch upstream (see "check if we have the original" below)
+    const originalAtHand = async () =>
+        await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original')
+        || (!usesUploadStore && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original'))
+        || (!!retentionStore && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original'))
     let avifStandIn = false
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
         negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
@@ -609,8 +615,7 @@ async function handleProxy(ctx: KoaContext) {
             const head = await storedHead(proxyStore, webpSiblingKey, storeSignal())
             if (head && !isStillWebp(head)) {
                 decision = 'stored-final'
-            } else if (head && encoderFreeNow()
-                && (await storeStatBounded(origStore, origKey, storeSignal(), ctx.log, 'original')).exists) {
+            } else if (head && encoderFreeNow() && await originalAtHand()) {
                 decision = 'render-avif'
             }
         }
