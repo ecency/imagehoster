@@ -195,18 +195,23 @@ describe('WebP first for AVIF clients', function() {
         const release = await occupyEncoder()
         const probe = encoderProbe.freeNow
         // the slot looks free, and the stored WebP is invalidated meanwhile, so the
-        // second run renders the WebP again and reaches the guard itself
+        // second run renders the WebP again and reaches the guard itself (the memory
+        // store deletes synchronously, inside storeRemove's executor)
         encoderProbe.freeNow = () => { void storeRemove(proxyStore, webpKey); return true }
+        const answer = get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, c)
         try {
-            const answer = get(url(src, 'format=match&mode=fit&width=600'), AVIF_ACCEPT, c)
-            await new Promise((resolve) => setTimeout(resolve, 300))
-            encoderProbe.freeNow = probe
-            await release()
-            assert.strictEqual((await answer).statusCode, 200)
+            // the upgrade was shed and the second run's WebP render now waits for a slot
+            for (let i = 0; i < 1500 && encodeLimitStats().queued === 0; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 10))
+            }
+            assert.strictEqual(encodeLimitStats().queued, 1, 'the second run queued its WebP render')
         } finally {
             encoderProbe.freeNow = probe
             await release()
+            // never leave the request running into the next test
+            await answer.catch(() => undefined)
         }
+        assert.strictEqual((await answer).statusCode, 200)
         await new Promise((resolve) => setTimeout(resolve, 100)) // holds settle after the response
         // the allowance holds 600 plus three more sizes: the refused upgrade took none of it
         for (const w of [320, 800, 1024]) {
@@ -326,14 +331,46 @@ describe('WebP first for AVIF clients', function() {
         const first = await get(variant, AVIF_ACCEPT)
         await storeWrite(proxyStore, origKeyOf(src), Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(40)]))
         const before = fetches
-        const started = Date.now()
-        const again = await get(variant, AVIF_ACCEPT)
-        // answered at once, not after the metadata retry walks the public mirrors
-        assert.ok(Date.now() - started < 400, `took ${Date.now() - started}ms`)
+        // the metadata retry walks the public mirrors; the upgrade must never get there
+        const utils = require('./../src/utils')
+        const retry = utils.getSharpMetadataWithRetry
+        let retries = 0
+        utils.getSharpMetadataWithRetry = (...args: any[]) => { retries++; return retry(...args) }
+        let again: any
+        try {
+            again = await get(variant, AVIF_ACCEPT)
+        } finally {
+            utils.getSharpMetadataWithRetry = retry
+        }
+        assert.strictEqual(retries, 0, 'no metadata retry')
         assert.strictEqual(again.statusCode, 200)
         assert.strictEqual(again.headers['content-type'], 'image/webp')
         assert.strictEqual(again.headers['etag'], first.headers['etag'])
         assert.strictEqual(fetches, before, 'no upstream fetch')
+    })
+
+    it('falls back to the stored WebP, unreported, when the AVIF encode fails', async function() {
+        this.timeout(20000)
+        const src = newSource()
+        const variant = url(src, 'format=match&mode=fit&width=600')
+        const first = await get(variant, AVIF_ACCEPT)
+        // readable headers, pixel data the encoder cannot get through
+        const corrupt = require('fs').readFileSync(require('path').resolve(__dirname, 'test-corrupt-pixels.webp'))
+        await storeWrite(proxyStore, origKeyOf(src), corrupt)
+        const sentry = require('./../src/sentry')
+        const capture = sentry.captureImageFailure
+        const reported: string[] = []
+        sentry.captureImageFailure = (kind: string, ...rest: any[]) => { reported.push(kind); return capture(kind, ...rest) }
+        let again: any
+        try {
+            again = await get(variant, AVIF_ACCEPT)
+        } finally {
+            sentry.captureImageFailure = capture
+        }
+        assert.strictEqual(again.statusCode, 200)
+        assert.strictEqual(again.headers['content-type'], 'image/webp')
+        assert.strictEqual(again.headers['etag'], first.headers['etag'])
+        assert.deepStrictEqual(reported, [], 'a failed optional upgrade is not an image failure')
     })
 
     it('answers an animation with its stored WebP for good, without a second animated encode', async function() {
