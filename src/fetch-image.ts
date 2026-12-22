@@ -233,6 +233,13 @@ export async function fetchImageWithFallbacks(
         skipUrls?: string[]
         skipNegativeCache?: boolean
         deadlineAt?: number
+        /**
+         * The caller already has an answer and only wants a better one: when the
+         * chain fails, throw. No negative-cache entry (a walk on a short optional
+         * budget must not turn the URL into a placeholder for everyone else), no
+         * default image, no failure report.
+         */
+        optional?: boolean
     } = {}
 ): Promise<{ res: NeedleResponse; isFallback: boolean }> {
     const skipUrls = (options.skipUrls !== undefined && options.skipUrls !== null) ? options.skipUrls : []
@@ -335,7 +342,7 @@ export async function fetchImageWithFallbacks(
                 ctxLog.error(e, `Fetch error at ${redactUrlForLog(candidate)}`)
             }
         }
-        if (!chainAborted && attempted > 0) {
+        if (!chainAborted && attempted > 0 && !options.optional) {
             // Only a chain that failed terminally at every hop is remembered for the
             // full TTL; if any hop merely timed out or errored, keep it brief.
             // An aborted chain is NOT negative-cached: a blacklist block has its
@@ -353,6 +360,8 @@ export async function fetchImageWithFallbacks(
             await markDeadUrl(urlString, ttl)
         }
     }
+
+    if (options.optional) { throw new Error('Optional fetch failed') }
 
     // Final fallback: default image (avatar or cover)
     try {
