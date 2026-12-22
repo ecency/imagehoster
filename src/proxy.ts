@@ -1050,6 +1050,8 @@ async function handleProxy(ctx: KoaContext) {
             throw new APIError({ cause: err, code: APIError.Code.InvalidImage, info: { url: urlString, key: imageKey,
                     metadata: 'fallback-failed' } })
         }
+        // an animation has no AVIF, and its render would wait for an encode slot
+        if (avifUpgrade && isAnimated) { throw new AvifUpgradeFallback('original is an animation', true) }
         if (avifUpgrade && !(metadata.width && metadata.height)) { throw new AvifUpgradeFallback('original has no size', true) }
         APIError.assert(metadata.width && metadata.height, APIError.Code.InvalidImage)
 

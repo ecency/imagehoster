@@ -11,7 +11,7 @@ import multihash from 'multihashes'
 
 import {app} from './../src/app'
 import {proxyStore, uploadStore} from './../src/common'
-import {AVIF_UPGRADE_FETCH_MS, resetUpgradeState, UPGRADE_FAILED_TTL_MS} from './../src/avif-upgrade'
+import {AVIF_UPGRADE_FETCH_MS, resetUpgradeState, samePicture, UPGRADE_FAILED_TTL_MS} from './../src/avif-upgrade'
 import {MAX_CACHED_ORIGINAL_SIZE} from './../src/constants'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
 import {clearDeadUrl, fetchImageWithFallbacks, isKnownDeadUrl, markDeadUrl} from './../src/fetch-image'
@@ -388,6 +388,34 @@ describe('WebP first for AVIF clients', function() {
                 assert.strictEqual(await storeExists(proxyStore, avifKey), false, 'nothing stored as the AVIF')
             })
         }
+
+        it('tells a transparent picture from an opaque one that looks the same on white', async function() {
+            const white = (alpha: number) => sharp({create: {width: 300, height: 200, channels: 4,
+                background: {r: 255, g: 255, b: 255, alpha}}})
+            const [clear, opaque] = [await white(0).webp().toBuffer(), await white(1).avif().toBuffer()]
+            assert.strictEqual(await samePicture(clear, opaque), false)
+            assert.strictEqual(await samePicture(clear, await white(0).avif().toBuffer()), true)
+            assert.strictEqual(await samePicture(await white(1).webp().toBuffer(), opaque), true)
+        })
+
+        it('does not wait for the encoder when the source has become an animation', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            respond = (res) => { res.writeHead(200); res.end(gif) }
+            const release = await occupyEncoder()
+            const probe = encoderProbe.freeNow
+            encoderProbe.freeNow = () => true // free when checked, taken after the fetch
+            const answer = get(variant, AVIF_ACCEPT)
+            try {
+                const res = await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve('queued'), 3000))])
+                assert.notStrictEqual(res, 'queued', 'the upgrade waited for an encode slot')
+                isStandIn(res, first)
+            } finally {
+                encoderProbe.freeNow = probe
+                await release()
+                await answer
+            }
+        })
 
         it('upgrades a detailed picture with transparency, which the two encoders render slightly differently', async function() {
             this.timeout(20000)

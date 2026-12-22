@@ -64,14 +64,21 @@ export const COMPARE_MAX_DIFF = 24
 export async function pictureDifference(a: Buffer, b: Buffer): Promise<number> {
     const [ma, mb] = await Promise.all([Sharp(a).metadata(), Sharp(b).metadata()])
     if (ma.width !== mb.width || ma.height !== mb.height) { return Infinity }
-    const grid = (bytes: Buffer) => Sharp(bytes)
-        .flatten({background: '#ffffff'})
-        .toColourspace('srgb')
-        .resize(COMPARE_GRID, COMPARE_GRID, {fit: 'fill', fastShrinkOnLoad: false})
-        .raw()
-        .toBuffer()
+    // colour as it looks on white (the colour under a transparent pixel is noise),
+    // and the transparency itself
+    const grid = async (bytes: Buffer) => {
+        const rgba = await Sharp(bytes)
+            .toColourspace('srgb')
+            .ensureAlpha()
+            .resize(COMPARE_GRID, COMPARE_GRID, {fit: 'fill', fastShrinkOnLoad: false})
+            .raw()
+            .toBuffer()
+        return Array.from(rgba, (v, i) => {
+            const alpha = rgba[i - i % 4 + 3]
+            return i % 4 === 3 ? alpha : v * alpha / 255 + 255 - alpha
+        })
+    }
     const [ga, gb] = await Promise.all([grid(a), grid(b)])
-    if (ga.length !== gb.length) { return Infinity }
     return ga.reduce((max, v, i) => Math.max(max, Math.abs(v - gb[i])), 0)
 }
 
