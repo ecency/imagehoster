@@ -491,25 +491,39 @@ describe('WebP first for AVIF clients', function() {
             assert.strictEqual(await isKnownDeadUrl(src), false, 'not negative-cached')
         })
 
-        for (const call of ['redisGet', 'redisDel']) {
-            it(`answers with the stored WebP and frees its slot when ${call} stalls`, async function() {
-                this.timeout(30000)
+        describe('when Redis stalls', function() {
+            const common = require('./../src/common')
+            const originals = {redisGet: common.redisGet, redisDel: common.redisDel}
+            const stall = (call: 'redisGet' | 'redisDel') => {
+                common[call] = (key: string) => key.startsWith('negfetch:') ? new Promise(() => undefined) : originals[call](key)
+            }
+            afterEach(() => { Object.assign(common, originals) })
+
+            it('answers with the stored WebP soon, without a fetch, when it cannot tell whether the URL is dead', async function() {
+                this.timeout(20000)
                 const {first, variant} = await webpOnly()
-                const common = require('./../src/common')
-                const original = common[call]
-                common[call] = (key: string) => key.startsWith('negfetch:') ? new Promise(() => undefined) : original(key)
-                try {
-                    const answer = await Promise.race([get(variant, AVIF_ACCEPT),
-                        new Promise((resolve) => setTimeout(() => resolve('stalled'), AVIF_UPGRADE_FETCH_MS + 2000))])
-                    assert.notStrictEqual(answer, 'stalled')
-                    isStandIn(answer, first)
-                } finally {
-                    common[call] = original
-                }
-                // the slot is free again, and a Redis stall is not held against the source
+                stall('redisGet')
+                const before = fetches
+                const answer = await Promise.race([get(variant, AVIF_ACCEPT),
+                    new Promise((resolve) => setTimeout(() => resolve('stalled'), 2500))])
+                assert.notStrictEqual(answer, 'stalled')
+                isStandIn(answer, first)
+                assert.strictEqual(fetches, before)
+                Object.assign(common, originals)
+                // the slot is free again, and the stall is not held against the source
                 assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
             })
-        }
+
+            it('still upgrades, holding nothing back, when the dead mark cannot be cleared', async function() {
+                this.timeout(20000)
+                const {variant} = await webpOnly()
+                stall('redisDel')
+                const answer: any = await Promise.race([get(variant, AVIF_ACCEPT),
+                    new Promise((resolve) => setTimeout(() => resolve('stalled'), 2500))])
+                assert.notStrictEqual(answer, 'stalled')
+                assert.strictEqual(answer.headers['content-type'], 'image/avif')
+            })
+        })
 
         it('does not fetch while the encoder is busy', async function() {
             this.timeout(20000)

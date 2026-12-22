@@ -230,36 +230,25 @@ async function fetchWithGuardedRedirects(
     }
 }
 
-/** Slack for the walk to end on its own deadline before `boundedOptional` cuts in. */
-const OPTIONAL_GRACE_MS = 500
+/** How long an `optional` fetch waits to learn whether the URL is known dead. */
+const OPTIONAL_DEAD_CHECK_MS = 1000
 
 /**
- * Ends an `optional` fetch once its deadline has passed, whatever it waits for:
- * the walk bounds its own fetches, but not the Redis calls around them. Reported
- * as not attempted, since the source is not what took the time.
+ * isKnownDeadUrl for an `optional` fetch: Redis calls have no deadline of their
+ * own, and a stalled one must not hold up a caller that already has an answer.
+ * No answer in time counts as dead, so nothing is fetched.
  */
-async function boundedOptional<T>(work: Promise<T>, deadlineAt?: number): Promise<T> {
-    if (deadlineAt === undefined) { return work }
+async function isKnownDeadUrlSoon(urlString: string): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined
-    const cut = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new OptionalFetchError(false)), Math.max(0, deadlineAt - Date.now()) + OPTIONAL_GRACE_MS)
-    })
+    const giveUp = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), OPTIONAL_DEAD_CHECK_MS) })
     try {
-        return await Promise.race([work, cut])
+        return await Promise.race([isKnownDeadUrl(urlString), giveUp])
     } finally {
         clearTimeout(timer)
     }
 }
 
-type FetchImageArgs = Parameters<typeof walkFallbacks>
-
-export function fetchImageWithFallbacks(...args: FetchImageArgs): ReturnType<typeof walkFallbacks> {
-    const options = args[5]
-    const work = walkFallbacks(...args)
-    return options && options.optional ? boundedOptional(work, options.deadlineAt) : work
-}
-
-async function walkFallbacks(
+export async function fetchImageWithFallbacks(
     urlString: string,
     urlParams: string,
     userAgent: string,
@@ -300,7 +289,7 @@ async function walkFallbacks(
         // their own. Fall through to the default image without touching upstream
         // and without negative-caching the URL as dead.
         ctxLog.warn({ urlString: redactUrlForLog(urlString) }, 'Skipping mirror chain for blacklisted URL or domain')
-    } else if (!options.skipNegativeCache && await isKnownDeadUrl(urlString)) {
+    } else if (!options.skipNegativeCache && await (options.optional ? isKnownDeadUrlSoon : isKnownDeadUrl)(urlString)) {
         ctxLog.info({ urlString: redactUrlForLog(urlString) }, 'Skipping mirror chain for recently failed URL')
     } else {
         let sawTransientFailure = false
@@ -357,7 +346,10 @@ async function walkFallbacks(
                     ctxLog.info({ candidate: redactUrlForLog(candidate) }, 'Fetch succeeded')
                     // A bypassed re-fetch (e.g. invalidate) may have proven a
                     // negatively cached URL alive again — drop the stale entry
-                    await clearDeadUrl(urlString)
+                    const cleared = clearDeadUrl(urlString)
+                    // an optional fetch holds a slot and the whole original by now:
+                    // never behind a stalled Redis
+                    if (options.optional) { void cleared.catch(() => undefined) } else { await cleared }
                     return { res, isFallback: false }
                 }
 
