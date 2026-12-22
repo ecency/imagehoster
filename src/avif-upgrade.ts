@@ -8,9 +8,14 @@
  *   holds a whole original in memory, and only that many could be encoded);
  * - a source whose upgrade failed is not asked again for UPGRADE_FAILED_TTL_MS;
  * - its own short budget, AVIF_UPGRADE_FETCH_MS: a client is waiting for an image
- *   we already have.
+ *   we already have. A source that needs longer keeps its WebP;
+ * - the AVIF has to show the picture the WebP shows (samePicture): a host may answer
+ *   200 with a "removed" picture by now, and the AVIF would be kept for a year.
+ *
+ * All of it is per worker: nothing is shared between processes.
  */
 
+import Sharp from 'sharp'
 import {encodeLimitStats} from './encode-limit'
 
 /** Upstream budget of one upgrade fetch, the mirror walk included. */
@@ -43,6 +48,36 @@ export function endUpgradeFetch(sourceKey: string, sourceFailed: boolean) {
     while (failedUntil.size > FAILED_MAX_KEYS) {
         failedUntil.delete(failedUntil.keys().next().value as string)
     }
+}
+
+/** Both pictures are compared as a grid of this many cells a side. */
+const COMPARE_GRID = 16
+/**
+ * Largest difference (0-255) a cell may show in any channel. Measured on real
+ * variants: the WebP and AVIF of one picture stay under 10, different pictures
+ * start around 80. That needs shrink-on-load off: it is coarser for WebP and put
+ * the same pairs as far apart as 60.
+ */
+export const COMPARE_MAX_DIFF = 24
+
+/** The largest cell difference between two renders of one size; Infinity when the sizes differ. */
+export async function pictureDifference(a: Buffer, b: Buffer): Promise<number> {
+    const [ma, mb] = await Promise.all([Sharp(a).metadata(), Sharp(b).metadata()])
+    if (ma.width !== mb.width || ma.height !== mb.height) { return Infinity }
+    const grid = (bytes: Buffer) => Sharp(bytes)
+        .flatten({background: '#ffffff'})
+        .toColourspace('srgb')
+        .resize(COMPARE_GRID, COMPARE_GRID, {fit: 'fill', fastShrinkOnLoad: false})
+        .raw()
+        .toBuffer()
+    const [ga, gb] = await Promise.all([grid(a), grid(b)])
+    if (ga.length !== gb.length) { return Infinity }
+    return ga.reduce((max, v, i) => Math.max(max, Math.abs(v - gb[i])), 0)
+}
+
+/** Whether two renders of one size show the same picture. */
+export async function samePicture(a: Buffer, b: Buffer): Promise<boolean> {
+    return await pictureDifference(a, b) <= COMPARE_MAX_DIFF
 }
 
 /** Exposed for tests. */

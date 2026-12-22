@@ -151,6 +151,14 @@ const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308])
  */
 export class FallbackChainAbortError extends Error {}
 
+/** An `optional` fetch that failed. `attempted`: upstream was asked at all. */
+export class OptionalFetchError extends Error {
+    constructor(readonly attempted: boolean) {
+        super('Optional fetch failed')
+        this.name = 'OptionalFetchError'
+    }
+}
+
 /** A redirect pointed at a blacklisted target. */
 export class BlacklistedTargetError extends FallbackChainAbortError {
     constructor() {
@@ -257,6 +265,7 @@ export async function fetchImageWithFallbacks(
         return !skipUrls.includes(url.trim())
     })
 
+    let upstreamAsked = false
     if (isBlacklistedUrl(urlString)) {
         // Covers the avatar/cover paths, which have no pre-cache blacklist gate of
         // their own. Fall through to the default image without touching upstream
@@ -342,6 +351,7 @@ export async function fetchImageWithFallbacks(
                 ctxLog.error(e, `Fetch error at ${redactUrlForLog(candidate)}`)
             }
         }
+        upstreamAsked = attempted > 0
         if (!chainAborted && attempted > 0 && !options.optional) {
             // Only a chain that failed terminally at every hop is remembered for the
             // full TTL; if any hop merely timed out or errored, keep it brief.
@@ -361,7 +371,7 @@ export async function fetchImageWithFallbacks(
         }
     }
 
-    if (options.optional) { throw new Error('Optional fetch failed') }
+    if (options.optional) { throw new OptionalFetchError(upstreamAsked) }
 
     // Final fallback: default image (avatar or cover)
     try {

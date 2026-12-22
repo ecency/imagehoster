@@ -1,5 +1,6 @@
 import 'mocha'
 import assert from 'assert'
+import config from 'config'
 import * as http from 'http'
 import {AddressInfo} from 'net'
 import needle from 'needle'
@@ -10,7 +11,7 @@ import multihash from 'multihashes'
 
 import {app} from './../src/app'
 import {proxyStore, uploadStore} from './../src/common'
-import {AVIF_UPGRADE_FETCH_MS, resetUpgradeState} from './../src/avif-upgrade'
+import {AVIF_UPGRADE_FETCH_MS, resetUpgradeState, UPGRADE_FAILED_TTL_MS} from './../src/avif-upgrade'
 import {MAX_CACHED_ORIGINAL_SIZE} from './../src/constants'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
 import {clearDeadUrl, fetchImageWithFallbacks, isKnownDeadUrl, markDeadUrl} from './../src/fetch-image'
@@ -367,6 +368,77 @@ describe('WebP first for AVIF clients', function() {
             })
         }
 
+        const solid = (width: number, height: number, background: any) =>
+            sharp({create: {width, height, channels: 3, background}}).jpeg().toBuffer()
+        for (const [what, picture] of [
+            ['another picture of the same size', () => solid(1600, 1000, {r: 235, g: 235, b: 235})],
+            ['the same picture at a smaller size', () => solid(161, 101, {r: 200, g: 90, b: 40})],
+            ['an animation', async () => gif],
+        ] as Array<[string, () => Promise<Buffer>]>) {
+            it(`keeps the stored WebP when the source now answers ${what}`, async function() {
+                this.timeout(20000)
+                const {src, first, variant} = await webpOnly()
+                const body = await picture()
+                respond = (res) => { res.writeHead(200); res.end(body) }
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                const before = fetches
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                assert.strictEqual(fetches, before, 'not tried again')
+                const avifKey = getImageKey(origKeyOf(src), {width: 600, mode: ScalingMode.Fit, format: OutputFormat.AVIF} as any)
+                assert.strictEqual(await storeExists(proxyStore, avifKey), false, 'nothing stored as the AVIF')
+            })
+        }
+
+        it('upgrades a detailed picture with transparency, which the two encoders render slightly differently', async function() {
+            this.timeout(20000)
+            const small = jpeg
+            const noise = await sharp({create: {width: 700, height: 500, channels: 3, background: '#808080',
+                noise: {type: 'gaussian', mean: 128, sigma: 60}} as any}).png().toBuffer()
+            jpeg = await sharp(noise).ensureAlpha(0.4).png().toBuffer()
+            try {
+                const {variant} = await webpOnly()
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            } finally {
+                jpeg = small
+            }
+        })
+
+        it('tries a failed source again once its failure has expired', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            respond = (res) => { res.writeHead(404); res.end() }
+            isStandIn(await get(variant, AVIF_ACCEPT), first)
+            respond = undefined
+            isStandIn(await get(variant, AVIF_ACCEPT), first)
+            const now = Date.now
+            Date.now = () => now() + UPGRADE_FAILED_TTL_MS + 1000
+            try {
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            } finally {
+                Date.now = now
+            }
+        })
+
+        it('never fetches an upload of our own that its store does not have', async function() {
+            this.timeout(20000)
+            const key = 'D' + multihash.toB58String(multihash.encode(createHash('sha256').update('own-upload-96').digest(), 'sha2-256'))
+            await storeWrite(uploadStore, key, jpeg)
+            const variant = variantOf(`${config.get('service_url')}/${key}/photo.jpg`)
+            const first = await get(variant, AVIF_ACCEPT)
+            assert.strictEqual(first.headers['content-type'], 'image/webp')
+            await storeRemove(uploadStore, key)
+            const mod = require('./../src/fetch-image')
+            const original = mod.fetchImageWithFallbacks
+            let calls = 0
+            mod.fetchImageWithFallbacks = (...args: any[]) => { calls++; return original(...args) }
+            try {
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+            } finally {
+                mod.fetchImageWithFallbacks = original
+            }
+            assert.strictEqual(calls, 0)
+        })
+
         it('does not fetch a URL already known to be dead', async function() {
             this.timeout(20000)
             const {src, first, variant} = await webpOnly()
@@ -378,6 +450,7 @@ describe('WebP first for AVIF clients', function() {
             } finally {
                 await clearDeadUrl(src)
             }
+            assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif', 'upgrades once the entry is gone')
         })
 
         it('answers with the stored WebP within the upgrade fetch budget when the source hangs', async function() {
