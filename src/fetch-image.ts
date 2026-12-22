@@ -230,7 +230,36 @@ async function fetchWithGuardedRedirects(
     }
 }
 
-export async function fetchImageWithFallbacks(
+/** Slack for the walk to end on its own deadline before `boundedOptional` cuts in. */
+const OPTIONAL_GRACE_MS = 500
+
+/**
+ * Ends an `optional` fetch once its deadline has passed, whatever it waits for:
+ * the walk bounds its own fetches, but not the Redis calls around them. Reported
+ * as not attempted, since the source is not what took the time.
+ */
+async function boundedOptional<T>(work: Promise<T>, deadlineAt?: number): Promise<T> {
+    if (deadlineAt === undefined) { return work }
+    let timer: NodeJS.Timeout | undefined
+    const cut = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new OptionalFetchError(false)), Math.max(0, deadlineAt - Date.now()) + OPTIONAL_GRACE_MS)
+    })
+    try {
+        return await Promise.race([work, cut])
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
+type FetchImageArgs = Parameters<typeof walkFallbacks>
+
+export function fetchImageWithFallbacks(...args: FetchImageArgs): ReturnType<typeof walkFallbacks> {
+    const options = args[5]
+    const work = walkFallbacks(...args)
+    return options && options.optional ? boundedOptional(work, options.deadlineAt) : work
+}
+
+async function walkFallbacks(
     urlString: string,
     urlParams: string,
     userAgent: string,

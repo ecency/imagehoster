@@ -491,6 +491,26 @@ describe('WebP first for AVIF clients', function() {
             assert.strictEqual(await isKnownDeadUrl(src), false, 'not negative-cached')
         })
 
+        for (const call of ['redisGet', 'redisDel']) {
+            it(`answers with the stored WebP and frees its slot when ${call} stalls`, async function() {
+                this.timeout(30000)
+                const {first, variant} = await webpOnly()
+                const common = require('./../src/common')
+                const original = common[call]
+                common[call] = (key: string) => key.startsWith('negfetch:') ? new Promise(() => undefined) : original(key)
+                try {
+                    const answer = await Promise.race([get(variant, AVIF_ACCEPT),
+                        new Promise((resolve) => setTimeout(() => resolve('stalled'), AVIF_UPGRADE_FETCH_MS + 2000))])
+                    assert.notStrictEqual(answer, 'stalled')
+                    isStandIn(answer, first)
+                } finally {
+                    common[call] = original
+                }
+                // the slot is free again, and a Redis stall is not held against the source
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            })
+        }
+
         it('does not fetch while the encoder is busy', async function() {
             this.timeout(20000)
             const {first, variant} = await webpOnly()
