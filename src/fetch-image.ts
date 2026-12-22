@@ -151,6 +151,14 @@ const REDIRECT_STATUS = new Set([301, 302, 303, 307, 308])
  */
 export class FallbackChainAbortError extends Error {}
 
+/** An `optional` fetch that failed. `attempted`: upstream was asked at all. */
+export class OptionalFetchError extends Error {
+    constructor(readonly attempted: boolean) {
+        super('Optional fetch failed')
+        this.name = 'OptionalFetchError'
+    }
+}
+
 /** A redirect pointed at a blacklisted target. */
 export class BlacklistedTargetError extends FallbackChainAbortError {
     constructor() {
@@ -222,6 +230,24 @@ async function fetchWithGuardedRedirects(
     }
 }
 
+/** How long an `optional` fetch waits to learn whether the URL is known dead. */
+const OPTIONAL_DEAD_CHECK_MS = 1000
+
+/**
+ * isKnownDeadUrl for an `optional` fetch: Redis calls have no deadline of their
+ * own, and a stalled one must not hold up a caller that already has an answer.
+ * No answer in time counts as dead, so nothing is fetched.
+ */
+async function isKnownDeadUrlSoon(urlString: string): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined
+    const giveUp = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(true), OPTIONAL_DEAD_CHECK_MS) })
+    try {
+        return await Promise.race([isKnownDeadUrl(urlString), giveUp])
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
 export async function fetchImageWithFallbacks(
     urlString: string,
     urlParams: string,
@@ -233,6 +259,13 @@ export async function fetchImageWithFallbacks(
         skipUrls?: string[]
         skipNegativeCache?: boolean
         deadlineAt?: number
+        /**
+         * The caller already has an answer and only wants a better one: when the
+         * chain fails, throw. No negative-cache entry (a walk on a short optional
+         * budget must not turn the URL into a placeholder for everyone else), no
+         * default image, no failure report.
+         */
+        optional?: boolean
     } = {}
 ): Promise<{ res: NeedleResponse; isFallback: boolean }> {
     const skipUrls = (options.skipUrls !== undefined && options.skipUrls !== null) ? options.skipUrls : []
@@ -250,12 +283,13 @@ export async function fetchImageWithFallbacks(
         return !skipUrls.includes(url.trim())
     })
 
+    let upstreamAsked = false
     if (isBlacklistedUrl(urlString)) {
         // Covers the avatar/cover paths, which have no pre-cache blacklist gate of
         // their own. Fall through to the default image without touching upstream
         // and without negative-caching the URL as dead.
         ctxLog.warn({ urlString: redactUrlForLog(urlString) }, 'Skipping mirror chain for blacklisted URL or domain')
-    } else if (!options.skipNegativeCache && await isKnownDeadUrl(urlString)) {
+    } else if (!options.skipNegativeCache && await (options.optional ? isKnownDeadUrlSoon : isKnownDeadUrl)(urlString)) {
         ctxLog.info({ urlString: redactUrlForLog(urlString) }, 'Skipping mirror chain for recently failed URL')
     } else {
         let sawTransientFailure = false
@@ -312,7 +346,10 @@ export async function fetchImageWithFallbacks(
                     ctxLog.info({ candidate: redactUrlForLog(candidate) }, 'Fetch succeeded')
                     // A bypassed re-fetch (e.g. invalidate) may have proven a
                     // negatively cached URL alive again — drop the stale entry
-                    await clearDeadUrl(urlString)
+                    const cleared = clearDeadUrl(urlString)
+                    // an optional fetch holds a slot and the whole original by now:
+                    // never behind a stalled Redis
+                    if (options.optional) { void cleared.catch(() => undefined) } else { await cleared }
                     return { res, isFallback: false }
                 }
 
@@ -335,7 +372,8 @@ export async function fetchImageWithFallbacks(
                 ctxLog.error(e, `Fetch error at ${redactUrlForLog(candidate)}`)
             }
         }
-        if (!chainAborted && attempted > 0) {
+        upstreamAsked = attempted > 0
+        if (!chainAborted && attempted > 0 && !options.optional) {
             // Only a chain that failed terminally at every hop is remembered for the
             // full TTL; if any hop merely timed out or errored, keep it brief.
             // An aborted chain is NOT negative-cached: a blacklist block has its
@@ -353,6 +391,8 @@ export async function fetchImageWithFallbacks(
             await markDeadUrl(urlString, ttl)
         }
     }
+
+    if (options.optional) { throw new OptionalFetchError(upstreamAsked) }
 
     // Final fallback: default image (avatar or cover)
     try {

@@ -1,5 +1,6 @@
 import 'mocha'
 import assert from 'assert'
+import config from 'config'
 import * as http from 'http'
 import {AddressInfo} from 'net'
 import needle from 'needle'
@@ -10,10 +11,13 @@ import multihash from 'multihashes'
 
 import {app} from './../src/app'
 import {proxyStore, uploadStore} from './../src/common'
+import {AVIF_UPGRADE_FETCH_MS, resetUpgradeState, samePicture, UPGRADE_FAILED_TTL_MS} from './../src/avif-upgrade'
+import {MAX_CACHED_ORIGINAL_SIZE} from './../src/constants'
 import {encodeLimitStats, withEncodeSlot} from './../src/encode-limit'
+import {clearDeadUrl, fetchImageWithFallbacks, isKnownDeadUrl, markDeadUrl} from './../src/fetch-image'
 import {encoderProbe, isStillWebp} from './../src/proxy'
 import {AVIF_STAND_IN_CACHE_CONTROL} from './../src/served-image'
-import {base58Enc, getImageKey, OutputFormat, ScalingMode, storeRemove, storeWrite} from './../src/utils'
+import {base58Enc, getImageKey, OutputFormat, ScalingMode, storeExists, storeRemove, storeWrite} from './../src/utils'
 import {makeAnimatedGif} from './animated-gif-fixture'
 
 const deferred = () => {
@@ -44,9 +48,12 @@ describe('WebP first for AVIF clients', function() {
     let jpeg: Buffer
     let webpSource: Buffer
     let fetches = 0
+    /** Set by a test to answer in place of the image server. */
+    let respond: ((res: http.ServerResponse) => void) | undefined
     const gif = makeAnimatedGif({width: 200, height: 150, frames: 8, noisy: true})
     const imageServer = http.createServer((req, res) => {
         fetches++
+        if (respond) { respond(res); return }
         const u = req.url || ''
         if (u.endsWith('.gif')) { res.writeHead(200, {'content-type': 'image/gif'}); res.end(gif); return }
         if (u.endsWith('.webp')) { res.writeHead(200, {'content-type': 'image/webp'}); res.end(webpSource); return }
@@ -279,20 +286,331 @@ describe('WebP first for AVIF clients', function() {
         assert.match(String(res.headers['cache-control']), /immutable/)
     })
 
-    it('serves the stored WebP rather than fetch the original again for the AVIF', async function() {
-        this.timeout(20000)
-        const src = newSource()
-        const variant = url(src, 'format=match&mode=fit&width=600')
-        const first = await get(variant, AVIF_ACCEPT)
-        assert.strictEqual(first.headers['content-type'], 'image/webp')
-        await storeRemove(proxyStore, origKeyOf(src)) // pruned, or too large to keep
-        const before = fetches
-        const again = await get(variant, AVIF_ACCEPT)
-        assert.strictEqual(again.statusCode, 200)
-        assert.strictEqual(again.headers['content-type'], 'image/webp')
-        assert.strictEqual(again.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
-        assert.strictEqual(again.headers['etag'], first.headers['etag'])
-        assert.strictEqual(fetches, before, 'no upstream fetch')
+    describe('when the original is in no store (#96)', function() {
+        const variantOf = (src: string) => url(src, 'format=match&mode=fit&width=600')
+        const isStandIn = (res: any, first: any) => {
+            assert.strictEqual(res.statusCode, 200)
+            assert.strictEqual(res.headers['content-type'], 'image/webp')
+            assert.strictEqual(res.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+            assert.strictEqual(res.headers['etag'], first.headers['etag'])
+        }
+        /** A source whose WebP is stored and whose original is not. */
+        async function webpOnly(ext = 'jpg') {
+            const src = newSource(ext)
+            const first = await get(variantOf(src), AVIF_ACCEPT)
+            assert.strictEqual(first.headers['content-type'], 'image/webp')
+            await storeRemove(proxyStore, origKeyOf(src))
+            return {src, first, variant: variantOf(src)}
+        }
+
+        beforeEach(() => { resetUpgradeState() })
+        afterEach(() => { respond = undefined })
+
+        it('fetches an original above the storage cap once more for the AVIF, and stores the AVIF', async function() {
+            this.timeout(30000)
+            const small = jpeg
+            // bytes after the end of the JPEG are ignored by the decoder
+            jpeg = Buffer.concat([small, Buffer.alloc(MAX_CACHED_ORIGINAL_SIZE)])
+            try {
+                const variant = variantOf(newSource())
+                const first = await get(variant, AVIF_ACCEPT)
+                assert.strictEqual(first.headers['content-type'], 'image/webp')
+                assert.strictEqual(first.headers['cache-control'], AVIF_STAND_IN_CACHE_CONTROL)
+
+                const before = fetches
+                // as a cache in front revalidates its expired copy
+                const second = await get(variant, AVIF_ACCEPT, {'if-none-match': String(first.headers['etag'])})
+                assert.strictEqual(second.statusCode, 200)
+                assert.strictEqual(second.headers['content-type'], 'image/avif')
+                assert.match(String(second.headers['cache-control']), /immutable/)
+                assert.notStrictEqual(second.headers['etag'], first.headers['etag'])
+                assert.strictEqual(fetches, before + 1, 'one more fetch')
+
+                const third = await get(variant, AVIF_ACCEPT)
+                assert.strictEqual(third.headers['content-type'], 'image/avif')
+                assert.strictEqual(third.headers['etag'], second.headers['etag'])
+                assert.strictEqual(fetches, before + 1, 'a stored hit')
+            } finally {
+                jpeg = small
+            }
+        })
+
+        for (const [what, answer] of [
+            ['is gone', (res: http.ServerResponse) => { res.writeHead(404); res.end('gone') }],
+            ['answers something that is not an image',
+                (res: http.ServerResponse) => { res.writeHead(200, {'content-type': 'text/html'}); res.end('<html>hello</html>') }],
+            ['answers an image that cannot be decoded',
+                (res: http.ServerResponse) => { res.writeHead(200); res.end(Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(40)])) }],
+        ] as Array<[string, (res: http.ServerResponse) => void]>) {
+            it(`keeps the stored WebP, leaves the URL usable and does not ask again when the source ${what}`, async function() {
+                this.timeout(30000)
+                const {src, first, variant} = await webpOnly()
+                const sentry = require('./../src/sentry')
+                const capture = sentry.captureImageFailure
+                const reported: string[] = []
+                sentry.captureImageFailure = (kind: string) => { reported.push(kind) }
+                respond = answer
+                try {
+                    const before = fetches
+                    isStandIn(await get(variant, AVIF_ACCEPT), first)
+                    assert.strictEqual(fetches, before + 1, 'tried once')
+                    isStandIn(await get(variant, AVIF_ACCEPT), first)
+                    assert.strictEqual(fetches, before + 1, 'not tried again')
+                } finally {
+                    sentry.captureImageFailure = capture
+                }
+                assert.deepStrictEqual(reported, [], 'a failed optional upgrade is not an image failure')
+                assert.strictEqual(await isKnownDeadUrl(src), false, 'not negative-cached')
+                // another size still renders from the source once it is back
+                respond = undefined
+                const other = await get(url(src, 'format=match&mode=fit&width=320'), WEBP_ACCEPT)
+                assert.match(String(other.headers['cache-control']), /immutable/)
+            })
+        }
+
+        const solid = (width: number, height: number, background: any) =>
+            sharp({create: {width, height, channels: 3, background}}).jpeg().toBuffer()
+        for (const [what, picture] of [
+            ['another picture of the same size', () => solid(1600, 1000, {r: 235, g: 235, b: 235})],
+            ['the same picture at a smaller size', () => solid(161, 101, {r: 200, g: 90, b: 40})],
+            ['an animation', async () => gif],
+        ] as Array<[string, () => Promise<Buffer>]>) {
+            it(`keeps the stored WebP when the source now answers ${what}`, async function() {
+                this.timeout(20000)
+                const {src, first, variant} = await webpOnly()
+                const body = await picture()
+                respond = (res) => { res.writeHead(200); res.end(body) }
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                const before = fetches
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                assert.strictEqual(fetches, before, 'not tried again')
+                const avifKey = getImageKey(origKeyOf(src), {width: 600, mode: ScalingMode.Fit, format: OutputFormat.AVIF} as any)
+                assert.strictEqual(await storeExists(proxyStore, avifKey), false, 'nothing stored as the AVIF')
+            })
+        }
+
+        it('tells a transparent picture from an opaque one that looks the same on white', async function() {
+            const white = (alpha: number) => sharp({create: {width: 300, height: 200, channels: 4,
+                background: {r: 255, g: 255, b: 255, alpha}}})
+            const [clear, opaque] = [await white(0).webp().toBuffer(), await white(1).avif().toBuffer()]
+            assert.strictEqual(await samePicture(clear, opaque), false)
+            assert.strictEqual(await samePicture(clear, await white(0).avif().toBuffer()), true)
+            assert.strictEqual(await samePicture(await white(1).webp().toBuffer(), opaque), true)
+        })
+
+        it('does not wait for the encoder when the source has become an animation', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            respond = (res) => { res.writeHead(200); res.end(gif) }
+            const release = await occupyEncoder()
+            const probe = encoderProbe.freeNow
+            encoderProbe.freeNow = () => true // free when checked, taken after the fetch
+            const answer = get(variant, AVIF_ACCEPT)
+            try {
+                const res = await Promise.race([answer, new Promise((resolve) => setTimeout(() => resolve('queued'), 3000))])
+                assert.notStrictEqual(res, 'queued', 'the upgrade waited for an encode slot')
+                isStandIn(res, first)
+            } finally {
+                encoderProbe.freeNow = probe
+                await release()
+                await answer
+            }
+        })
+
+        it('upgrades a detailed picture with transparency, which the two encoders render slightly differently', async function() {
+            this.timeout(20000)
+            const small = jpeg
+            const noise = await sharp({create: {width: 700, height: 500, channels: 3, background: '#808080',
+                noise: {type: 'gaussian', mean: 128, sigma: 60}} as any}).png().toBuffer()
+            jpeg = await sharp(noise).ensureAlpha(0.4).png().toBuffer()
+            try {
+                const {variant} = await webpOnly()
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            } finally {
+                jpeg = small
+            }
+        })
+
+        it('tries a failed source again once its failure has expired', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            respond = (res) => { res.writeHead(404); res.end() }
+            isStandIn(await get(variant, AVIF_ACCEPT), first)
+            respond = undefined
+            isStandIn(await get(variant, AVIF_ACCEPT), first)
+            const now = Date.now
+            Date.now = () => now() + UPGRADE_FAILED_TTL_MS + 1000
+            try {
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            } finally {
+                Date.now = now
+            }
+        })
+
+        it('never fetches an upload of our own that its store does not have', async function() {
+            this.timeout(20000)
+            const key = 'D' + multihash.toB58String(multihash.encode(createHash('sha256').update('own-upload-96').digest(), 'sha2-256'))
+            await storeWrite(uploadStore, key, jpeg)
+            const variant = variantOf(`${config.get('service_url')}/${key}/photo.jpg`)
+            const first = await get(variant, AVIF_ACCEPT)
+            assert.strictEqual(first.headers['content-type'], 'image/webp')
+            await storeRemove(uploadStore, key)
+            const mod = require('./../src/fetch-image')
+            const original = mod.fetchImageWithFallbacks
+            let calls = 0
+            mod.fetchImageWithFallbacks = (...args: any[]) => { calls++; return original(...args) }
+            try {
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+            } finally {
+                mod.fetchImageWithFallbacks = original
+            }
+            assert.strictEqual(calls, 0)
+        })
+
+        it('does not fetch a URL already known to be dead', async function() {
+            this.timeout(20000)
+            const {src, first, variant} = await webpOnly()
+            await markDeadUrl(src)
+            try {
+                const before = fetches
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                assert.strictEqual(fetches, before)
+            } finally {
+                await clearDeadUrl(src)
+            }
+            assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif', 'upgrades once the entry is gone')
+        })
+
+        it('answers with the stored WebP within the upgrade fetch budget when the source hangs', async function() {
+            this.timeout(30000)
+            const {src, first, variant} = await webpOnly()
+            respond = () => undefined // never answers
+            const started = Date.now()
+            isStandIn(await get(variant, AVIF_ACCEPT), first)
+            assert.ok(Date.now() - started < AVIF_UPGRADE_FETCH_MS + 2000, 'bounded by its own budget')
+            assert.strictEqual(await isKnownDeadUrl(src), false, 'not negative-cached')
+        })
+
+        describe('when Redis stalls', function() {
+            const common = require('./../src/common')
+            const originals = {redisGet: common.redisGet, redisDel: common.redisDel}
+            const stall = (call: 'redisGet' | 'redisDel') => {
+                common[call] = (key: string) => key.startsWith('negfetch:') ? new Promise(() => undefined) : originals[call](key)
+            }
+            afterEach(() => { Object.assign(common, originals) })
+
+            it('answers with the stored WebP soon, without a fetch, when it cannot tell whether the URL is dead', async function() {
+                this.timeout(20000)
+                const {first, variant} = await webpOnly()
+                stall('redisGet')
+                const before = fetches
+                const answer = await Promise.race([get(variant, AVIF_ACCEPT),
+                    new Promise((resolve) => setTimeout(() => resolve('stalled'), 2500))])
+                assert.notStrictEqual(answer, 'stalled')
+                isStandIn(answer, first)
+                assert.strictEqual(fetches, before)
+                Object.assign(common, originals)
+                // the slot is free again, and the stall is not held against the source
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+            })
+
+            it('still upgrades, holding nothing back, when the dead mark cannot be cleared', async function() {
+                this.timeout(20000)
+                const {variant} = await webpOnly()
+                stall('redisDel')
+                const answer: any = await Promise.race([get(variant, AVIF_ACCEPT),
+                    new Promise((resolve) => setTimeout(() => resolve('stalled'), 2500))])
+                assert.notStrictEqual(answer, 'stalled')
+                assert.strictEqual(answer.headers['content-type'], 'image/avif')
+            })
+        })
+
+        it('does not fetch while the encoder is busy', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            const release = await occupyEncoder()
+            try {
+                const before = fetches
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                assert.strictEqual(fetches, before)
+            } finally {
+                await release()
+            }
+        })
+
+        it('fetches once for repeat requests at the same time', async function() {
+            this.timeout(20000)
+            const {first, variant} = await webpOnly()
+            const gate = deferred()
+            respond = (res) => { void gate.promise.then(() => { res.writeHead(200); res.end(jpeg) }) }
+            const before = fetches
+            const upgrade = get(variant, AVIF_ACCEPT)
+            try {
+                for (let i = 0; i < 300 && fetches === before; i++) { await new Promise((r) => setTimeout(r, 10)) }
+                assert.strictEqual(fetches, before + 1)
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+                assert.strictEqual(fetches, before + 1, 'no second fetch while one runs')
+            } finally {
+                gate.release()
+            }
+            assert.strictEqual((await upgrade).headers['content-type'], 'image/avif')
+        })
+
+        it('runs no more upgrade fetches at once than there are encode slots', async function() {
+            this.timeout(20000)
+            const {limit} = encodeLimitStats()
+            const sources: Array<{first: any, variant: string}> = []
+            for (let i = 0; i <= limit; i++) { sources.push(await webpOnly()) }
+            const gate = deferred()
+            respond = (res) => { void gate.promise.then(() => { res.writeHead(200); res.end(jpeg) }) }
+            const before = fetches
+            const running = sources.slice(0, limit).map((s) => get(s.variant, AVIF_ACCEPT))
+            try {
+                for (let i = 0; i < 300 && fetches < before + limit; i++) { await new Promise((r) => setTimeout(r, 10)) }
+                assert.strictEqual(fetches, before + limit)
+                isStandIn(await get(sources[limit].variant, AVIF_ACCEPT), sources[limit].first)
+                assert.strictEqual(fetches, before + limit)
+            } finally {
+                gate.release()
+                await Promise.all(running)
+            }
+        })
+
+        it('gives its slot back after every upgrade that succeeds', async function() {
+            this.timeout(30000)
+            for (let i = 0; i <= encodeLimitStats().limit; i++) {
+                const {variant} = await webpOnly()
+                assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif', `upgrade ${i + 1}`)
+            }
+        })
+
+        it('an optional fetch that fails throws instead of loading the default image', async function() {
+            this.timeout(20000)
+            const src = newSource()
+            const asked: string[] = []
+            respond = (res) => { asked.push(String((res as any).req.url)); res.writeHead(404); res.end() }
+            const log = {info() { /* quiet */ }, warn() { /* quiet */ }, error() { /* quiet */ }}
+            await assert.rejects(fetchImageWithFallbacks(src, base58Enc(src), 'test', `http://localhost:${imagePort}/default.png`, log,
+                {optional: true, deadlineAt: Date.now() + 3000}), /Optional fetch failed/)
+            assert.ok(asked.length > 0)
+            assert.ok(!asked.includes('/default.png'), 'the default image is not fetched')
+        })
+
+        it('upgrades later when only the encoder was taken during the fetch', async function() {
+            this.timeout(20000)
+            const {src, first, variant} = await webpOnly()
+            const release = await occupyEncoder()
+            const probe = encoderProbe.freeNow
+            encoderProbe.freeNow = () => true // free when checked, taken after the fetch
+            try {
+                isStandIn(await get(variant, AVIF_ACCEPT), first)
+            } finally {
+                encoderProbe.freeNow = probe
+                await release()
+            }
+            assert.strictEqual(await storeExists(proxyStore, origKeyOf(src)), false, 'the fetched original is not stored')
+            assert.strictEqual((await get(variant, AVIF_ACCEPT)).headers['content-type'], 'image/avif')
+        })
     })
 
     it('renders the AVIF from an archived original, which needs no upstream fetch', async function() {

@@ -8,6 +8,7 @@ import Sharp from 'sharp'
 import type {Metadata} from 'sharp'
 import {URL} from 'url'
 import {DEFERRED_CACHE_CONTROL, mainProfileVariant} from './avif-repair'
+import {AVIF_UPGRADE_FETCH_MS, beginUpgradeFetch, endUpgradeFetch, samePicture} from './avif-upgrade'
 import {isArchiveStore, KoaContext, proxyStore, retentionStore, uploadStore} from './common'
 import {
     AVIF_OPTIONS,
@@ -30,7 +31,7 @@ import {
 } from './served-image'
 import {renderAnimatedVariant} from './animated'
 import {clientGoneSignal, encodeLimitStats, encodeNeedsSlot, isEncodeAborted, isEncodeShed, runEncode} from './encode-limit'
-import {fetchImageWithFallbacks} from './fetch-image'
+import {fetchImageWithFallbacks, OptionalFetchError} from './fetch-image'
 import {captureImageFailure} from './sentry'
 import {applyGuardDecision, checkVariantWalk, formatQueryValue, Reservation, settleReservation} from './variant-guard'
 import {
@@ -292,6 +293,16 @@ interface GuardState {
 interface UpgradeState {
     /** set when the AVIF upgrade gave up: the second run serves the stored WebP */
     avifUpgradeFallback?: boolean
+    /** the source this request may fetch again for the AVIF, see avif-upgrade.ts */
+    upgradeFetch?: string
+}
+
+/** Gives back the upgrade fetch this request claimed, if it did. */
+function releaseUpgradeFetch(ctx: KoaContext, sourceFailed: boolean) {
+    const state = ctx.state as UpgradeState
+    if (state.upgradeFetch === undefined) { return }
+    endUpgradeFetch(state.upgradeFetch, sourceFailed)
+    state.upgradeFetch = undefined
 }
 
 /**
@@ -299,8 +310,9 @@ interface UpgradeState {
  * answered with the WebP variant (#94). AVIF is the costliest encode we run, and
  * many variants are requested once and never again, so the AVIF is made only for
  * a size asked for a second time (its WebP is then stored) with an encode slot
- * free right now and the original at hand (never a second upstream fetch, which
- * could end in a placeholder where a good WebP is stored). An animation, or a
+ * free right now. The original comes from a store, or, when none has it (too
+ * large to keep, or pruned), from one optional upstream fetch (#96, see
+ * avif-upgrade.ts) that leaves the stored WebP as the answer if it fails. An animation, or a
  * source passed through, stored under the WebP key is the final answer: its
  * AVIF render would be the same bytes. Every client that takes AVIF decodes WebP, so the WebP body is
  * safe under the AVIF cache key; it goes out with AVIF_STAND_IN_CACHE_CONTROL so
@@ -338,14 +350,15 @@ export function isStillWebp(head: Buffer): boolean {
 
 /**
  * The AVIF upgrade of a size whose WebP is stored (#94) is optional: whenever it
- * cannot finish from what is at hand (refused by the variant guard, original not
- * stored or unreadable, encoder taken meanwhile, render not real), the request is
- * answered with the stored WebP instead, never with a fetch, a placeholder, a
- * wait for an encode slot or a 429. Thrown before anything is sent;
- * proxyHandler runs the request again in stand-in mode.
+ * cannot finish (refused by the variant guard, original unreadable or not
+ * fetched, encoder taken meanwhile, render not real), the request is answered
+ * with the stored WebP instead, never with a placeholder, a wait for an encode
+ * slot or a 429. Thrown before anything is sent; proxyHandler runs the request
+ * again in stand-in mode. `sourceFailed`: the source is the reason, so fetching
+ * it again soon is pointless.
  */
 class AvifUpgradeFallback extends Error {
-    constructor(readonly reason: string) { super(`AVIF upgrade not done: ${reason}`) }
+    constructor(readonly reason: string, readonly sourceFailed = false) { super(`AVIF upgrade not done: ${reason}`) }
 }
 
 /** Seam for tests: whether the AVIF upgrade may start, see encoderFreeNow. */
@@ -368,6 +381,7 @@ export async function proxyHandler(ctx: KoaContext) {
         } catch (err) {
             if (!(err instanceof AvifUpgradeFallback)) { throw err }
             ctx.tag({avif_upgrade: err.reason})
+            releaseUpgradeFetch(ctx, err.sourceFailed)
             // a guard slot the upgrade took is given back now: the second run may
             // take its own (when the stored WebP went missing meanwhile), and only
             // the hold left in ctx.state is settled below
@@ -380,6 +394,7 @@ export async function proxyHandler(ctx: KoaContext) {
             await handleProxy(ctx)
         }
     } finally {
+        releaseUpgradeFetch(ctx, false)
         const vg = (ctx.state as GuardState).variantGuard
         // the hold may resolve only now on a slow ledger; `stored` is final by then
         if (vg) { void vg.hold.then((r) => settleReservation(ctx, r, vg.stored, vg.legacy)) }
@@ -625,6 +640,15 @@ async function handleProxy(ctx: KoaContext) {
         await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original')
         || (!usesUploadStore && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original'))
         || (!!retentionStore && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original'))
+    const readStoredWebp = async () => {
+        const signal = storeSignal()
+        try {
+            return await readStream(proxyStore.createReadStream({ key: webpSiblingKey, signal } as any), signal)
+        } catch (err) {
+            ctx.log.warn({ err: (err as Error).message, imageKey: webpSiblingKey }, 'stored WebP read failed')
+            return undefined
+        }
+    }
     let avifStandIn = false
     let avifUpgrade = false
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
@@ -648,8 +672,14 @@ async function handleProxy(ctx: KoaContext) {
             const upgradeGaveUp = !!(ctx.state as UpgradeState).avifUpgradeFallback
             if (sibling && !isStillWebp(sibling.head)) {
                 decision = 'stored-final'
-            } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow() && await originalAtHand()) {
-                decision = 'render-avif'
+            } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow()) {
+                if (await originalAtHand()) {
+                    decision = 'render-avif'
+                } else if (!usesUploadStore && !substitution && beginUpgradeFetch(origKey)) {
+                    // too large to store, or pruned: worth one optional fetch (#96)
+                    (ctx.state as UpgradeState).upgradeFetch = origKey
+                    decision = 'render-avif'
+                }
             }
         }
         if (decision === 'render-avif') {
@@ -884,7 +914,10 @@ async function handleProxy(ctx: KoaContext) {
             contentType = await mimeMagic(origin.bytes)
         }
     } else {
-        if (avifUpgrade) { throw new AvifUpgradeFallback('original not at hand') }
+        // gone since the check above, with no fetch claimed for it
+        if (avifUpgrade && (ctx.state as UpgradeState).upgradeFetch === undefined) {
+            throw new AvifUpgradeFallback('original not at hand')
+        }
         ctx.tag({ store: 'fetch' })
 
         let res: NeedleResponse
@@ -895,11 +928,19 @@ async function handleProxy(ctx: KoaContext) {
                 'EcencyProxy/1.0 (+https://github.com/ecency)',
                 DefaultAvatar,
                 ctx.log,
-                { skipNegativeCache: !!options.invalidate, deadlineAt: fetchDeadlineAt }
+                {
+                    skipNegativeCache: !!options.invalidate,
+                    deadlineAt: avifUpgrade ? Math.min(fetchDeadlineAt, Date.now() + AVIF_UPGRADE_FETCH_MS) : fetchDeadlineAt,
+                    optional: avifUpgrade,
+                }
             )
             res = result.res
             origin = worstOf(fromFetch(result), substitution)
         } catch (err) {
+            if (avifUpgrade) {
+                // a URL skipped as recently dead cost nothing and says nothing new
+                throw new AvifUpgradeFallback('original not fetched', !(err instanceof OptionalFetchError) || err.attempted)
+            }
             ctx.log.error({ err, urlString }, 'fetchImageWithFallbacks failed')
             captureImageFailure('all_fallbacks_failed', ctx, { urlString, error: String(err) })
             throw new APIError({ code: APIError.Code.InvalidImage, info: { fallback: 'true' } })
@@ -909,6 +950,7 @@ async function handleProxy(ctx: KoaContext) {
         contentType = contentType.toLowerCase()
 
         if (!AcceptedContentTypes.includes(contentType)) {
+            if (avifUpgrade) { throw new AvifUpgradeFallback('fetched original is not an image', true) }
             ctx.log.error({ url: urlString, type: contentType }, 'Unsupported content type, defaulted')
             captureImageFailure('unsupported_content_type', ctx, { urlString, contentType })
             // needle leaves response/read timeouts disabled by default, so this
@@ -930,7 +972,9 @@ async function handleProxy(ctx: KoaContext) {
 
         APIError.assert(Buffer.isBuffer(origin.bytes), APIError.Code.InvalidImage)
 
-        if (shouldCacheOriginal(res.bytes, {image: origin, usesUploadStore, isLegacy})) {
+        // an upgrade keeps only its AVIF: these bytes are not proven decodable yet,
+        // and stored they would replace what other sizes would fetch
+        if (!avifUpgrade && shouldCacheOriginal(res.bytes, {image: origin, usesUploadStore, isLegacy})) {
             ctx.log.debug('storing original image %s', origKey)
             try {
                 await storeImage(origStore, origKey, origin, storeSignal())
@@ -955,11 +999,11 @@ async function handleProxy(ctx: KoaContext) {
 
         let metadata: Metadata
         if (avifUpgrade) {
-            // the retry below re-walks the mirrors; the upgrade never fetches
+            // the retry below re-walks the mirrors, which the upgrade never does
             try {
                 await Sharp(origin.bytes, {failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS}).metadata()
             } catch (_err) {
-                throw new AvifUpgradeFallback('stored original undecodable')
+                throw new AvifUpgradeFallback('original undecodable', true)
             }
         }
         try {
@@ -1006,7 +1050,9 @@ async function handleProxy(ctx: KoaContext) {
             throw new APIError({ cause: err, code: APIError.Code.InvalidImage, info: { url: urlString, key: imageKey,
                     metadata: 'fallback-failed' } })
         }
-        if (avifUpgrade && !(metadata.width && metadata.height)) { throw new AvifUpgradeFallback('original has no size') }
+        // an animation has no AVIF, and its render would wait for an encode slot
+        if (avifUpgrade && isAnimated) { throw new AvifUpgradeFallback('original is an animation', true) }
+        if (avifUpgrade && !(metadata.width && metadata.height)) { throw new AvifUpgradeFallback('original has no size', true) }
         APIError.assert(metadata.width && metadata.height, APIError.Code.InvalidImage)
 
         // Animated sources (GIF, animated WebP, APNG) are re-rendered by a path of
@@ -1141,7 +1187,7 @@ async function handleProxy(ctx: KoaContext) {
                     throw err
                 }
                 // the stored WebP answers a failed upgrade: no failure report, no recovery
-                if (avifUpgrade) { throw new AvifUpgradeFallback('encode failed') }
+                if (avifUpgrade) { throw new AvifUpgradeFallback('encode failed', true) }
                 ctx.log.error({ err, urlString, imageKey }, 'sharp.toBuffer() failed')
                 captureImageFailure('sharp_tobuffer_failed', ctx, { urlString, imageKey, origIsUpload, origFromCache, error: String(err) })
                 if (options.blur) {
@@ -1180,7 +1226,15 @@ async function handleProxy(ctx: KoaContext) {
         }
         } // end still Sharp pipeline
 
-        if (avifUpgrade && !isRealImage(rendered)) { throw new AvifUpgradeFallback(`render ${rendered.kind}`) }
+        if (avifUpgrade && !isRealImage(rendered)) { throw new AvifUpgradeFallback(`render ${rendered.kind}`, true) }
+        if (avifUpgrade && !origFromCache) {
+            // The source may answer with another picture by now. The stored WebP is
+            // what this size looks like; an AVIF that shows anything else is dropped.
+            const webp = await readStoredWebp()
+            if (!webp) { throw new AvifUpgradeFallback('stored WebP unreadable') }
+            const same = contentType === 'image/avif' && await samePicture(webp, rendered.bytes).catch(() => false)
+            if (!same) { throw new AvifUpgradeFallback('fetched original shows another picture', true) }
+        }
         // Legacy requests are never persisted (open proxy, see legacy-proxy.ts).
         // Everything else is decided by the value: storeImage writes a real render
         // and refuses a placeholder or a passthrough, whichever branch produced it.
