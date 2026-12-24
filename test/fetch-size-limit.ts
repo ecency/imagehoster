@@ -1,5 +1,6 @@
 import 'mocha'
 import assert from 'assert'
+import {getEventListeners} from 'events'
 import * as fs from 'fs'
 import * as http from 'http'
 import needle from 'needle'
@@ -162,6 +163,26 @@ describe('fetch size limit', function() {
         const started = Date.now()
         await assert.rejects(realFetchUrl(`http://localhost:${ port }/cut.png`, {parse_response: false, read_timeout: 5000}))
         assert(Date.now() - started < 2000, 'no wait for the read timeout')
+    })
+
+    it('leaves nothing at the signal, which would keep the image until its time is up', async function() {
+        answers['/kept.png'] = (res) => send(res, {body: png})
+        for (const maxBytes of [LIMIT, 10]) {
+            const signal = AbortSignal.timeout(10000)
+            const fetched = realFetchUrl(`http://localhost:${ port }/kept.png`, {parse_response: false, signal, maxBytes})
+            assert.equal(await fetched.then(() => 'fetched', () => 'refused'), maxBytes === LIMIT ? 'fetched' : 'refused')
+            assert.deepEqual(getEventListeners(signal, 'abort'), [])
+        }
+    })
+
+    it('refuses an answer that has arrived completely, on a connection that stays open', async function() {
+        // an error nobody catches would end the process, and fails this test
+        const agent = new http.Agent({keepAlive: true})
+        answers['/small.png'] = (res) => send(res, packed(Buffer.alloc(LIMIT + 1)))
+        const small = realFetchUrl(`http://localhost:${ port }/small.png`, {parse_response: false, maxBytes: LIMIT, agent})
+        await assert.rejects(small, utilsModule.BodyTooLargeError)
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        agent.destroy()
     })
 
     it('fails at once when the time is up before it starts', async function() {

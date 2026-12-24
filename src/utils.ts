@@ -335,25 +335,34 @@ const CONTENT_ENCODINGS = new Set<unknown>(['gzip', 'x-gzip', 'deflate', 'x-defl
  * `maxBytes` is the limit for the body, as received and as unpacked. The promise
  * settles as soon as the answer ends, however it ends.
  */
-export function fetchUrl(url: string, options: needle.NeedleOptions & {maxBytes?: number, signal?: AbortSignal}) {
-    const maxBytes = options.maxBytes ?? MAX_FETCH_SIZE
+export function fetchUrl(
+    url: string,
+    {signal, maxBytes = MAX_FETCH_SIZE, ...options}: needle.NeedleOptions & {maxBytes?: number, signal?: AbortSignal},
+) {
     return new Promise<NeedleResponse>((resolve, reject) => {
         let settled = false
         let answer: any
         const body: any = needle.get(url, {...options, parse_cookies: false}, (error, response) => {
             if (error) { return stop(error) }
-            settled = true
+            settle()
             resolve(response)
         })
+        const expired = () => stop(new Error('Fetch deadline reached'))
+        const settle = () => {
+            settled = true
+            // or the signal keeps the answer until its time is up, as it would with needle's own listener
+            signal?.removeEventListener('abort', expired)
+        }
         const stop = (error: Error, connected = true) => {
             if (settled) { return }
-            settled = true
+            settle()
             // needle stays silent when the request had already ended by itself
             reject(error)
-            body.request.destroy(error)
+            // without the error: a complete answer has left the connection, where nobody would catch it
+            body.request.destroy()
             // ends the unpacking too, which outlives the request
             if (connected) { body.destroy() }
-            // needle's timers and the signal hold the answer until they end
+            // needle's timers hold the answer until they end
             if (answer) { answer.body = [] }
         }
         const counter = () => {
@@ -376,7 +385,8 @@ export function fetchUrl(url: string, options: needle.NeedleOptions & {maxBytes?
         })
         body.on('data', counter())
         body.on('close', () => stop(new Error('Answer ended early')))
-        options.signal?.addEventListener('abort', () => stop(new Error('Fetch deadline reached')), {once: true})
+        signal?.addEventListener('abort', expired, {once: true})
+        if (signal?.aborted) { expired() }
     })
 }
 
