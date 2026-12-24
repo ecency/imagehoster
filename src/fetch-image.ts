@@ -12,7 +12,15 @@ import {
     FETCH_READ_TIMEOUT_MS,
     FETCH_RESPONSE_TIMEOUT_MS,
 } from './constants'
-import { assertPublicUrl, fetchUrl, getUrlHashKey, isBlacklistedUrl, NeedleResponse, redactUrlForLog } from './utils'
+import {
+    assertPublicUrl,
+    BodyTooLargeError,
+    fetchUrl,
+    getUrlHashKey,
+    isBlacklistedUrl,
+    NeedleResponse,
+    redactUrlForLog,
+} from './utils'
 
 // imgur refuses requests from datacenter networks, so the origin fetch and every
 // server-side mirror below fail the same way for its images. DuckDuckGo's image
@@ -259,6 +267,8 @@ export async function fetchImageWithFallbacks(
         skipUrls?: string[]
         skipNegativeCache?: boolean
         deadlineAt?: number
+        /** Largest body a candidate may answer with, MAX_FETCH_SIZE when not given. */
+        maxBytes?: number
         /**
          * The caller already has an answer and only wants a better one: when the
          * chain fails, throw. No negative-cache entry (a walk on a short optional
@@ -335,6 +345,7 @@ export async function fetchImageWithFallbacks(
                     read_timeout: phase(FETCH_READ_TIMEOUT_MS),
                     user_agent: userAgent,
                     signal: AbortSignal.timeout(clamped(FETCH_CANDIDATE_WALL_MS)),
+                    maxBytes: options.maxBytes,
                 })
 
                 if (
@@ -365,6 +376,16 @@ export async function fetchImageWithFallbacks(
                     ctxLog.warn({ candidate: redactUrlForLog(candidate), reason: (e as Error).name }, 'Abandoning mirror chain')
                     chainAborted = true
                     break
+                }
+                if (e instanceof BodyTooLargeError) {
+                    ctxLog.warn({ candidate: redactUrlForLog(candidate), reason: (e as Error).name }, 'Answer too large')
+                    // The mirrors get their copy from the original, so a too large
+                    // original ends the walk. Unlike an aborted chain this is
+                    // negative-cached: the next request would only download it up
+                    // to the limit again. A too large copy says nothing about the
+                    // candidates after it.
+                    if (candidate === urlString) { break }
+                    continue
                 }
                 if (candidate !== speculativeHttpsUrl && !isTerminalError(e)) {
                     sawTransientFailure = true

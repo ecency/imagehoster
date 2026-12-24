@@ -899,7 +899,7 @@ async function handleProxy(ctx: KoaContext) {
             )
             res = result.res
             origin = worstOf(fromFetch(result), substitution)
-            if (shouldCacheOriginal(res.bytes, {image: origin, usesUploadStore, isLegacy})) {
+            if (shouldCacheOriginal(res.body.length, {image: origin, usesUploadStore, isLegacy})) {
                 ctx.log.debug('storing original readStream catch %s', origKey)
                 try {
                     await storeImage(origStore, origKey, origin, storeSignal())
@@ -909,7 +909,7 @@ async function handleProxy(ctx: KoaContext) {
                 }
             } else {
                 ctx.log.debug('not-storing original %s (upload=%s, kind=%s, legacy=%s, bytes=%d, cap=%d)',
-                    origKey, usesUploadStore, origin.kind, isLegacy, res.bytes, MAX_CACHED_ORIGINAL_SIZE)
+                    origKey, usesUploadStore, origin.kind, isLegacy, res.body.length, MAX_CACHED_ORIGINAL_SIZE)
             }
             contentType = await mimeMagic(origin.bytes)
         }
@@ -974,7 +974,7 @@ async function handleProxy(ctx: KoaContext) {
 
         // an upgrade keeps only its AVIF: these bytes are not proven decodable yet,
         // and stored they would replace what other sizes would fetch
-        if (!avifUpgrade && shouldCacheOriginal(res.bytes, {image: origin, usesUploadStore, isLegacy})) {
+        if (!avifUpgrade && shouldCacheOriginal(res.body.length, {image: origin, usesUploadStore, isLegacy})) {
             ctx.log.debug('storing original image %s', origKey)
             try {
                 await storeImage(origStore, origKey, origin, storeSignal())
@@ -984,7 +984,7 @@ async function handleProxy(ctx: KoaContext) {
             }
         } else {
             ctx.log.debug('not-storing original %s (upload=%s, kind=%s, legacy=%s, bytes=%d, cap=%d)',
-                origKey, usesUploadStore, origin.kind, isLegacy, res.bytes, MAX_CACHED_ORIGINAL_SIZE)
+                origKey, usesUploadStore, origin.kind, isLegacy, res.body.length, MAX_CACHED_ORIGINAL_SIZE)
         }
     }
 
