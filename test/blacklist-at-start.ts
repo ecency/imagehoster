@@ -12,7 +12,7 @@ describe('block lists at start', function() {
         const asked: string[] = []
         needleModule.get = (url: string, _options: any, done: any) => {
             asked.push(url)
-            setImmediate(() => done(null, {body: JSON.stringify({images: [], accounts: [], domains: []})}))
+            setImmediate(() => done(null, {complete: true, body: JSON.stringify({images: [], accounts: [], domains: []})}))
             return new EventEmitter()
         }
         // The lists are first asked for while the modules load each other, so load them anew

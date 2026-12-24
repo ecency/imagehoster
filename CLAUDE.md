@@ -160,7 +160,7 @@ Key configuration sections:
 - `upload_limits` - Rate limit config (duration, max, reputation, app credentials)
 - `upload_store`, `proxy_store` - Blob store configurations
 - `max_image_size`, `max_image_width`, `max_image_height` - Size limits (`max_image_size` defaults to 20MB)
-- `max_fetch_size` - Largest answer to an upstream fetch (default 50MB), counted as received and as unpacked (`fetchUrl`). A larger original ends the mirror walk and is negative-cached for the full TTL unless an earlier candidate failed transiently
+- `max_fetch_size` - Largest answer to an upstream fetch (default 50MB), counted as received and as unpacked (`fetchUrl`). A larger original ends the mirror walk and is negative-cached for the full TTL
 - `max_cached_original_size` - Largest original the proxy cache keeps a copy of (default 1MB, `0` disables). Does not apply to avatar/cover originals, which are a bounded, frequently re-read set worth ~0.1% of the store
 - `animated_passthrough_max_size` - Largest animated source served through untouched (default 100KB). Above it the animation is re-rendered at the requested size; see src/animated.ts
 - `max_animated_input_pixels` - Frames x source width x height an animated source may be READ at (default 300M)

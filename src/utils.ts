@@ -342,10 +342,12 @@ export function fetchUrl(
     return new Promise<NeedleResponse>((resolve, reject) => {
         let settled = false
         let answer: any
-        const body: any = needle.get(url, {...options, parse_cookies: false}, (error, response) => {
+        const body: any = needle.get(url, {...options, parse_cookies: false, decode_response: false}, (error, response) => {
             if (error) { return stop(error) }
             settle()
             resolve(response)
+            // the answer may not have ended, and nothing reads it any more
+            if (!response.complete) { body.request.destroy() }
         })
         const expired = () => stop(new Error('Fetch deadline reached'))
         const settle = () => {

@@ -122,6 +122,37 @@ describe('fetch size limit', function() {
         assert(sent < 32 * MB, `the source could send ${ sent } bytes`)
     })
 
+    it('closes the connection of an image it already has', async function() {
+        const answer = packed(png)
+        let closed: Promise<unknown> | undefined
+        answers['/early.png'] = (res) => {
+            closed = new Promise((resolve) => res.on('close', () => resolve('closed')))
+            res.writeHead(200, {'content-type': 'image/png', ...answer.headers})
+            // the answer stays open
+            res.write(Buffer.concat([answer.body, Buffer.alloc(1)]))
+        }
+        const result = await fetch('/early.png')
+        assert.equal(result.isFallback, false)
+        assert.equal(Buffer.compare(result.res.body, png), 0)
+        const waited = new Promise((resolve) => setTimeout(() => resolve('still open'), 1500))
+        assert.equal(await Promise.race([closed, waited]), 'closed')
+    })
+
+    it('stops at the signal while the answer is still coming', async function() {
+        answers['/slow.png'] = (res) => { res.writeHead(200, {'content-type': 'image/png'}); res.write(png) }
+        const started = Date.now()
+        const signal = AbortSignal.timeout(300)
+        await assert.rejects(realFetchUrl(`http://localhost:${ port }/slow.png`, {parse_response: false, follow_max: 0, read_timeout: 5000, signal}), /deadline/)
+        assert(Date.now() - started < 2500, 'no wait for the read timeout')
+    })
+
+    it('serves an answer whose content-encoding names nothing known', async function() {
+        answers['/named.png'] = (res) => send(res, {headers: {'content-encoding': 'aws-chunked'}, body: png})
+        const result = await fetch('/named.png')
+        assert.equal(result.isFallback, false)
+        assert.equal(Buffer.compare(result.res.body, png), 0)
+    })
+
     it('refuses a larger declared length without waiting for the body', async function() {
         let closed: Promise<unknown> | undefined
         answers['/declared.png'] = (res) => {
