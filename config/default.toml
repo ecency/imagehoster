@@ -75,8 +75,14 @@ log_level = 'warn'
 # where to write logs, can be file path or stdout/err
 log_output = 'stdout'
 
-# max image size to allow uploading and proxying, in bytes
+# max image size to allow uploading, and to store an original of, in bytes
 max_image_size = 20000000 # 20mb
+
+# Largest answer to an upstream fetch, in bytes, counted both as it arrives and as
+# it unpacks. A larger one is a failed fetch: the download stops there, and the
+# request gets the placeholder. Keep it above max_image_size: an image between the
+# two is rendered and served, only its original is not stored.
+max_fetch_size = 50000000 # 50mb
 
 # Reject decompression bombs: maximum input pixels (width*height) Sharp will
 # decode. 100 MP (~10000x10000) admits all real-world photos and phone cameras

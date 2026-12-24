@@ -13,8 +13,9 @@ import Sharp from 'sharp'
 import type {Metadata, Sharp as SharpImage} from 'sharp'
 import { URL } from 'url'
 
+// Before ./blacklist, which fetches the block lists while it is loaded and needs them
+import { AVIF_OPTIONS, INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_FETCH_SIZE, MAX_INPUT_PIXELS } from './constants'
 import { domainBlacklist, imageBlacklist } from './blacklist'
-import { AVIF_OPTIONS, INTERNAL_SERVICE_ORIGINS, isEmptyImageUrl, MAX_ANIMATED_INPUT_PIXELS, MAX_INPUT_PIXELS } from './constants'
 import { APIError } from './error'
 import {fetchImageWithFallbacks} from './fetch-image'
 import { logger } from './logger'
@@ -319,11 +320,63 @@ export interface NeedleResponse extends http.IncomingMessage {
     cookies?: { [name: string]: any }
 }
 
-export function fetchUrl(url: string, options: needle.NeedleOptions) {
+/** The answer to a fetch is larger than `maxBytes`, so the rest was not taken. */
+export class BodyTooLargeError extends Error {
+    constructor(maxBytes: number) {
+        super(`Response body is larger than ${ maxBytes } bytes`)
+        this.name = 'BodyTooLargeError'
+    }
+}
+
+/** What an answer may be packed with. Any other name is passed on as it is. */
+const CONTENT_ENCODINGS = new Set<unknown>(['gzip', 'x-gzip', 'deflate', 'x-deflate', 'br'])
+
+/**
+ * `maxBytes` is the limit for the body, as received and as unpacked. The promise
+ * settles as soon as the answer ends, however it ends.
+ */
+export function fetchUrl(url: string, options: needle.NeedleOptions & {maxBytes?: number, signal?: AbortSignal}) {
+    const maxBytes = options.maxBytes ?? MAX_FETCH_SIZE
     return new Promise<NeedleResponse>((resolve, reject) => {
-        needle.get(url, options, (error, response) => {
-            if (error) { reject(error) } else { resolve(response) }
+        let settled = false
+        let answer: any
+        const body: any = needle.get(url, {...options, parse_cookies: false}, (error, response) => {
+            if (error) { return stop(error) }
+            settled = true
+            resolve(response)
         })
+        const stop = (error: Error, connected = true) => {
+            if (settled) { return }
+            settled = true
+            // needle stays silent when the request had already ended by itself
+            reject(error)
+            body.request.destroy(error)
+            // ends the unpacking too, which outlives the request
+            if (connected) { body.destroy() }
+            // needle's timers and the signal hold the answer until they end
+            if (answer) { answer.body = [] }
+        }
+        const counter = () => {
+            let bytes = 0
+            return (chunk: Buffer) => {
+                bytes += chunk.length
+                if (bytes > maxBytes) { stop(new BodyTooLargeError(maxBytes)) }
+            }
+        }
+        body.on('response', (response: http.IncomingMessage) => {
+            answer = response
+            if (!CONTENT_ENCODINGS.has(response.headers['content-encoding'])) { delete response.headers['content-encoding'] }
+            // only `body` is used, so the bytes as received are not kept a second time
+            Object.defineProperty(response, 'raw', {get: () => [], set: () => undefined})
+            if (Number(response.headers['content-length']) > maxBytes) {
+                // needle connects `body` after this event, so only the request can end here
+                return stop(new BodyTooLargeError(maxBytes), false)
+            }
+            response.on('data', counter())
+        })
+        body.on('data', counter())
+        body.on('close', () => stop(new Error('Answer ended early')))
+        options.signal?.addEventListener('abort', () => stop(new Error('Fetch deadline reached')), {once: true})
     })
 }
 
