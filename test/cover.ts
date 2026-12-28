@@ -13,7 +13,7 @@ import {initBlacklistService} from './../src/blacklist-service'
 import {proxyStore} from './../src/common'
 import {getImageKey, getUrlHashKey, OutputFormat, ScalingMode, storeExists} from './../src/utils'
 import {realEtag} from './../src/served-image'
-import {BROKEN_COVER_URL, mockProfiles, pointHealthyProfileAt} from './index'
+import {BROKEN_COVER_URL, cdnCopiesOf, largeImage, mockProfiles, pointHealthyProfileAt, purgedDuring} from './index'
 
 describe('cover', function() {
     let port: number
@@ -29,7 +29,14 @@ describe('cover', function() {
 
     // A source that genuinely loads, for the tests that need a real image rather
     // than a placeholder: every fixture URL in mockProfiles points nowhere
-    const imageServer = http.createServer((_req, res) => {
+    let large: Buffer
+    before(async () => { large = await largeImage() })
+    const imageServer = http.createServer((req, res) => {
+        if (String(req.url).startsWith('/large.png')) {
+            res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Encoding': 'gzip' })
+            res.end(large)
+            return
+        }
         fs.createReadStream(path.resolve(__dirname, 'test.jpg')).pipe(res)
     })
     before((done) => {
@@ -241,5 +248,62 @@ describe('cover', function() {
             delete mockProfiles.blockycover
             await new Promise<void>((resolve) => { srcServer.close(() => resolve()) })
         }
+    })
+
+    describe('the CDN purge after a fetch', function() {
+        this.slow(5000)
+        this.timeout(30000)
+        let tries = 0
+        /** What a first request purges when the cover of the account is at that URL. */
+        const purgedFor = (source: string) => {
+            const name = `fetched${ ++tries }`
+            const base = `http://localhost:${ (imageServer.address() as any).port }`
+            mockProfiles[name] = {
+                ...mockProfiles.healthy,
+                name,
+                metadata: { profile: { cover_image: source.replace('{base}', base) } },
+            }
+            return purgedDuring(async () => {
+                const res = await needle('get', `http://localhost:${port}/u/${name}/cover`)
+                assert.equal(res.statusCode, 200)
+            })
+        }
+        const everyCopy = () => cdnCopiesOf([`/u/fetched${ tries }/cover`])
+
+        it('is asked for once the image is stored', async function() {
+            const purged = await purgedFor('{base}/small.jpg')
+            assert.deepEqual(purged.sort(), everyCopy())
+        })
+
+        it('is asked for also when the image is too large to be stored', async function() {
+            const purged = await purgedFor('{base}/large.png')
+            const origKey = getUrlHashKey(mockProfiles[`fetched${ tries }`].metadata.profile.cover_image)
+            assert.equal(await storeExists(proxyStore, origKey), false)
+            assert.deepEqual(purged.sort(), everyCopy())
+        })
+
+        it('is not asked for when storing failed: each request fetches again then', async function() {
+            const real = proxyStore.createWriteStream
+            ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
+            try {
+                assert.deepEqual(await purgedFor('{base}/unstored.jpg'), [])
+            } finally {
+                ;(proxyStore as any).createWriteStream = real
+            }
+        })
+
+        it('is not asked for when the render of a too large image is not stored either', async function() {
+            const real = proxyStore.createWriteStream
+            ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
+            try {
+                assert.deepEqual(await purgedFor('{base}/large.png?unstored'), [])
+            } finally {
+                ;(proxyStore as any).createWriteStream = real
+            }
+        })
+
+        it('is not asked for a placeholder', async function() {
+            assert.deepEqual(await purgedFor('http://no-such-host.invalid/cover.jpg'), [])
+        })
     })
 })

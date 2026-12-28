@@ -239,6 +239,15 @@ async function handleCover(ctx: KoaContext) {
     }
   }
 
+  const purgeAccount = () => {
+    const serviceUrl = new URL(config.get('service_url'))
+    purgeCache(`${serviceUrl.origin}/u/${username}/cover`)
+  }
+  // A fetched image purges the CDN once it is stored, or its render when it is too
+  // large itself. With neither stored every request fetches again, and each would
+  // empty the CDN.
+  let tooLargeToStore = false
+
   let origin: ServedImage
   let contentType: string
 
@@ -291,19 +300,22 @@ async function handleCover(ctx: KoaContext) {
       // A fallback here is the default cover's bytes, not this user's image.
       // storeImage refuses to persist it under the user's key regardless; the
       // explicit check is what keeps the purge and the log honest.
-      if (res.bytes <= Number.parseInt(config.get('max_image_size')) && !isFallbackImage(origin)) {
-        ctx.log.debug('storing original %s', origKey)
+      if (!isFallbackImage(origin)) {
         try {
-          await storeImage(origStore, origKey, origin, storeSignal())
-          // Purge Cloudflare cache for this user's cover endpoint since we fetched a new image
-          const serviceUrl = new URL(config.get('service_url'))
-          purgeCache(`${serviceUrl.origin}/u/${username}/cover`)
+          if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
+            ctx.log.debug('storing original %s', origKey)
+            await storeImage(origStore, origKey, origin, storeSignal())
+            purgeAccount()
+          } else {
+            tooLargeToStore = true
+            ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
+          }
         } catch (err) {
           ctx.log.error({ err, origKey }, 'failed to store original cover image')
           // Continue serving - storage failure shouldn't block response
         }
       } else {
-        ctx.log.debug('not-storing original %s (bytes=%d, kind=%s)', origKey, res.bytes, origin.kind)
+        ctx.log.debug('not-storing original %s (kind=%s)', origKey, origin.kind)
       }
     } catch (cause) {
       ctx.log.error(cause, 'Image fetch failed')
@@ -339,6 +351,7 @@ async function handleCover(ctx: KoaContext) {
   try {
     if (await storeImage(proxyStore, imageKey, rendered, storeSignal())) {
       ctx.log.debug('stored converted %s', imageKey)
+      if (tooLargeToStore) { purgeAccount() }
     } else {
       ctx.log.debug('not-storing fallback variant %s (%s)', imageKey, (rendered as FallbackImage).reason)
     }

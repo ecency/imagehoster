@@ -77,7 +77,7 @@ NODE_ENV=test mocha --require ts-node/register test/[filename].ts --grep 'test p
 - Hive signature verification: `secp256k1_sign(sha256('ImageSigningChallenge'+image_data))`
 - Rate limiting via Redis (700 uploads per week default)
 - Reputation threshold check (min 10 reputation)
-- Max image size: 20MB (`max_image_size`, configurable) — applies to both uploads and proxied fetches
+- Max image size: 20MB (`max_image_size`, configurable) for uploads. A proxied source may be larger, up to `max_fetch_size`; its render is stored, its original is not
 - Multipart parsing with Busboy, single file per request
 - HiveSigner tokens (`/hs` routes): the signed message type must be `login`, `posting`, `offline`, `code` or `refresh`, and it must name an `app`. A message carrying a `code_challenge` key (any value, null and empty included) is refused: it is a PKCE code, valid only through HiveSigner's token exchange, which checks the verifier the upload never sees (#85)
 - Content hash stored as multihash identifier
@@ -160,6 +160,7 @@ Key configuration sections:
 - `upload_limits` - Rate limit config (duration, max, reputation, app credentials)
 - `upload_store`, `proxy_store` - Blob store configurations
 - `max_image_size`, `max_image_width`, `max_image_height` - Size limits (`max_image_size` defaults to 20MB)
+- `max_fetch_size` - Largest answer to an upstream fetch (default 50MB), counted as received and as unpacked (`fetchUrl`). A larger original ends the mirror walk and is negative-cached for the full TTL
 - `max_cached_original_size` - Largest original the proxy cache keeps a copy of (default 1MB, `0` disables). Does not apply to avatar/cover originals, which are a bounded, frequently re-read set worth ~0.1% of the store
 - `animated_passthrough_max_size` - Largest animated source served through untouched (default 100KB). Above it the animation is re-rendered at the requested size; see src/animated.ts
 - `max_animated_input_pixels` - Frames x source width x height an animated source may be READ at (default 300M)
@@ -213,7 +214,7 @@ VCL template at `config/varnish-user.vcl`.
 - The AVIF tag also names the AVIF encoding (`AVIF_CACHE_KEY_TAG` in src/utils.ts): `avif420` is 4:2:0, the AV1 Main profile. It replaced `avif`, whose edge copies are 4:4:4 (High profile, blank on many Android phones). A fifth rewrite tags explicit `format=avif` `/p/` requests with it too (one body for every client, so only the key changes; the origin ignores a tag on a non-negotiated request). Whenever the AVIF the origin writes changes, bump the tag in src/utils.ts and the script together (a test checks they agree), keep the old one in `PREVIOUS_AVIF_CACHE_KEY_TAGS`, deploy the origin, then `apply` the rules: every AVIF request moves to a fresh key with no purge, and the WebP and catch-all groups stay warm. The origin accepts a previous tag for the AVIF group (what it sends there is right for those clients), so the order cannot leave AVIF clients uncached
 - The `_acc=0` group mixes clients that name no image type (`*/*`, most bots) with ones that list only JPEG/PNG. For an AVIF or HEIF *source* the first get the source passed through, which the second cannot decode, so the guard also answers `no-cache, no-store` for an AVIF/HEIF body under `_acc=0`. Those requests always reach the origin; JPEG/PNG answers in that group stay cacheable
 - After deploys: purge avatar prefix. As with Varnish, this no longer has to undo persisted fallbacks; it only clears edge copies, which expire on their own in 120s for fallback renders
-- A failed avatar/cover fetch no longer triggers the Cloudflare purge that accompanies a successful store write, so a transient upstream outage leaves the previously cached good avatar in place instead of replacing it with the default
+- The Cloudflare purge of an avatar or cover goes out once the fetched original is stored, or the render of an original that is too large to store. A failed fetch triggers none, so a transient upstream outage leaves the previously cached good avatar in place instead of replacing it with the default
 
 Docker Compose configured for 4 replicas with rolling updates and resource limits.
 
@@ -273,7 +274,7 @@ Note: `--exit` flag kept on Mocha as a safety net against any hanging sockets. A
 
 - Sharp cannot process some valid images (unusual JPEG encodings) that browsers render fine. The proxy then serves the original bytes (intentional, not a bug). The pipeline reads with `failOn: 'none'`, so a truncated JPEG renders as far as its data goes (`test/lenient-decode.ts`); a source whose metadata cannot be read at all still fails
 - Animations at or under `animated_passthrough_max_size`, and every APNG (libvips reads it as one page), pass through at original dimensions and are sized by frontend CSS. Larger GIF and animated WebP are re-rendered, unless a frame or pixel budget is exceeded, or the render is not smaller or fails that animation check (see above); those pass through too (see src/animated.ts)
-- Images are fully buffered in memory (up to 60MB+ per request) — no streaming pipeline
+- Images are fully buffered in memory (each fetch up to `max_fetch_size`) — no streaming pipeline
 - Proxy and avatar/cover use different key formats for the same store (multihash base58 vs hex) — by design, not worth unifying (tiny overlap, different invalidation patterns, migration risk)
 - `ignorecache` and `invalidate` are both gated on the `x-invalidate-key` header against `invalidate_token`. An unauthenticated `ignorecache` is *neutralized*, not rejected: the parameter is dropped and the request resumes normal cache handling rather than 403ing, so a stray benign caller still gets its image. This is not a guaranteed cache hit — a genuine miss still fetches and renders, and Varnish passes these requests to the backend regardless. What the gate removes is the ability to force a miss on a variant that *is* cached. Blocking it at the edge would be separate configuration work.
 - Every upstream fetch a request makes shares one wall-clock budget (`FETCH_DEADLINE_MS`, default 25s, overridable via `fetch_deadline_ms`). The mirror walk stops rather than starting a candidate it cannot finish, and a walk truncated that way only ever earns the short 60s negative-cache TTL because it learned nothing conclusive. The default-image fetch is reserved budget outside the deadline, so an exhausted chain still gets to *attempt* the placeholder; that fetch has its own timeouts and can itself fail, in which case the request still ends in an error. Retune without a rebuild by restarting with `NODE_CONFIG='{"fetch_deadline_ms":40000}'` — `config/` is baked into the image.

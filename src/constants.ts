@@ -56,6 +56,18 @@ export const MAX_INPUT_PIXELS = (() => {
 })()
 
 /**
+ * Largest body one upstream fetch may hold, in bytes, counted both as it arrives
+ * and as it unpacks. A larger answer is a failed fetch. Above `max_image_size` on
+ * purpose: an image between the two is still rendered and served, only its
+ * original is not stored. Configurable via `max_fetch_size`; defaults to 50 MB.
+ */
+export const MAX_FETCH_SIZE = (() => {
+    if (!config.has('max_fetch_size')) { return 50_000_000 }
+    const v = Number(config.get('max_fetch_size'))
+    return Number.isSafeInteger(v) && v > 0 ? v : 50_000_000
+})()
+
+/**
  * Maximum input pixels an ANIMATED source may total across all its frames.
  *
  * MAX_INPUT_PIXELS is sized for a still decode, where the pixel count IS the

@@ -196,6 +196,7 @@ service_url = 'https://i.ecency.com'
 
 # Image limits
 max_image_size = 20000000    # 20MB
+max_fetch_size = 50000000    # 50MB, largest answer to an upstream fetch, as received and as unpacked
 max_image_width = 1280
 max_image_height = 1280
 max_custom_image_width = 2000

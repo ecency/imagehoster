@@ -243,6 +243,19 @@ async function handleAvatar(ctx: KoaContext) {
     }
   }
 
+  // One call, not four: purgeCache expands each URL across every service
+  // hostname, so four separate calls would be eight requests to Cloudflare.
+  const purgeAccount = () => {
+    const serviceUrl = new URL(config.get('service_url'))
+    purgeCache(['', 'small', 'medium', 'large'].map(
+      (size) => `${serviceUrl.origin}/u/${username}/avatar/${size}`
+    ))
+  }
+  // A fetched image purges the CDN once it is stored, or its render when it is too
+  // large itself. With neither stored every request fetches again, and each would
+  // empty the CDN.
+  let tooLargeToStore = false
+
   let origin: ServedImage
   let contentType: string
 
@@ -295,23 +308,22 @@ async function handleAvatar(ctx: KoaContext) {
       // A fallback here is the default avatar's bytes, not this user's image.
       // storeImage refuses to persist it under the user's key regardless; the
       // explicit check is what keeps the purge and the log honest.
-      if (res.bytes <= Number.parseInt(config.get('max_image_size')) && !isFallbackImage(origin)) {
-        ctx.log.debug('storing original %s', origKey)
+      if (!isFallbackImage(origin)) {
         try {
-          await storeImage(origStore, origKey, origin, storeSignal())
-          // Purge Cloudflare cache for this user's avatar endpoint since we fetched a new image
-          // One call, not four: purgeCache expands each URL across every service
-          // hostname, so four separate calls would be eight requests to Cloudflare.
-          const serviceUrl = new URL(config.get('service_url'))
-          purgeCache(['', 'small', 'medium', 'large'].map(
-            (size) => `${serviceUrl.origin}/u/${username}/avatar/${size}`
-          ))
+          if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
+            ctx.log.debug('storing original %s', origKey)
+            await storeImage(origStore, origKey, origin, storeSignal())
+            purgeAccount()
+          } else {
+            tooLargeToStore = true
+            ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
+          }
         } catch (err) {
           ctx.log.error({ err, origKey }, 'failed to store original avatar image')
           // Continue serving - storage failure shouldn't block response
         }
       } else {
-        ctx.log.debug('not-storing original %s (bytes=%d, kind=%s)', origKey, res.bytes, origin.kind)
+        ctx.log.debug('not-storing original %s (kind=%s)', origKey, origin.kind)
       }
     } catch (cause) {
       ctx.log.error(cause, 'Image fetch failed')
@@ -347,6 +359,7 @@ async function handleAvatar(ctx: KoaContext) {
   try {
     if (await storeImage(proxyStore, imageKey, rendered, storeSignal())) {
       ctx.log.debug('stored converted %s', imageKey)
+      if (tooLargeToStore) { purgeAccount() }
     } else {
       ctx.log.debug('not-storing fallback variant %s (%s)', imageKey, (rendered as FallbackImage).reason)
     }
