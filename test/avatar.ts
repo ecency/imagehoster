@@ -13,7 +13,7 @@ import {initBlacklistService} from './../src/blacklist-service'
 import {proxyStore} from './../src/common'
 import {getImageKey, getUrlHashKey, OutputFormat, ScalingMode, storeExists} from './../src/utils'
 import {realEtag} from './../src/served-image'
-import {BROKEN_AVATAR_URL, largeImage, mockProfiles, pointHealthyProfileAt, purgedDuring} from './index'
+import {BROKEN_AVATAR_URL, cdnCopiesOf, largeImage, mockProfiles, pointHealthyProfileAt, purgedDuring} from './index'
 
 describe('avatar', function() {
     let port: number
@@ -341,24 +341,19 @@ describe('avatar', function() {
                 assert.equal(res.statusCode, 200)
             })
         }
-        /** The sizes of the avatar that are purged, and nothing else is. */
-        const sizesOf = (purged: string[]) => Array.from(new Set(purged.map((url) => {
-            const [path, size] = new URL(url).pathname.split(`/u/fetched${ tries }/avatar/`)
-            assert.equal(path, '', url)
-            return size
-        }))).sort()
-        const allSizes = ['', 'large', 'medium', 'small']
+        /** Every size of the avatar, each address once. */
+        const everySize = () => cdnCopiesOf(['', 'small', 'medium', 'large'].map((size) => `/u/fetched${ tries }/avatar/${ size }`))
 
         it('is asked for once the image is stored', async function() {
             const purged = await purgedFor('{base}/small.jpg')
-            assert.deepEqual(sizesOf(purged), allSizes)
+            assert.deepEqual(purged.sort(), everySize())
         })
 
         it('is asked for also when the image is too large to be stored', async function() {
             const purged = await purgedFor('{base}/large.png')
             const origKey = getUrlHashKey(mockProfiles[`fetched${ tries }`].metadata.profile.profile_image)
             assert.equal(await storeExists(proxyStore, origKey), false)
-            assert.deepEqual(sizesOf(purged), allSizes)
+            assert.deepEqual(purged.sort(), everySize())
         })
 
         it('is not asked for when storing failed: each request fetches again then', async function() {

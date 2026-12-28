@@ -13,7 +13,7 @@ import {initBlacklistService} from './../src/blacklist-service'
 import {proxyStore} from './../src/common'
 import {getImageKey, getUrlHashKey, OutputFormat, ScalingMode, storeExists} from './../src/utils'
 import {realEtag} from './../src/served-image'
-import {BROKEN_COVER_URL, largeImage, mockProfiles, pointHealthyProfileAt, purgedDuring} from './index'
+import {BROKEN_COVER_URL, cdnCopiesOf, largeImage, mockProfiles, pointHealthyProfileAt, purgedDuring} from './index'
 
 describe('cover', function() {
     let port: number
@@ -268,18 +268,18 @@ describe('cover', function() {
                 assert.equal(res.statusCode, 200)
             })
         }
-        const isOfAccount = (url: string) => url.includes(`/u/fetched${ tries }/cover`)
+        const everyCopy = () => cdnCopiesOf([`/u/fetched${ tries }/cover`])
 
         it('is asked for once the image is stored', async function() {
             const purged = await purgedFor('{base}/small.jpg')
-            assert(purged.length >= 1 && purged.every(isOfAccount), purged.join())
+            assert.deepEqual(purged.sort(), everyCopy())
         })
 
         it('is asked for also when the image is too large to be stored', async function() {
             const purged = await purgedFor('{base}/large.png')
             const origKey = getUrlHashKey(mockProfiles[`fetched${ tries }`].metadata.profile.cover_image)
             assert.equal(await storeExists(proxyStore, origKey), false)
-            assert(purged.length >= 1 && purged.every(isOfAccount), purged.join())
+            assert.deepEqual(purged.sort(), everyCopy())
         })
 
         it('is not asked for when storing failed: each request fetches again then', async function() {

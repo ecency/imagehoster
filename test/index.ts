@@ -221,6 +221,12 @@ export async function purgedDuring(during: () => Promise<unknown>): Promise<stri
     return purged
 }
 
+/** Every copy that the CDN keeps of these paths, sorted: on each host, untagged and for each format. */
+export function cdnCopiesOf(paths: string[]): string[] {
+    return [config.get<string>('service_url'), 'https://images.ecency.com'].flatMap((origin) => paths.flatMap((path) =>
+        ['', '?&_acc=avif420', '?&_acc=webp', '?&_acc=0'].map((tag) => `${origin}${path}${tag}`))).sort()
+}
+
 /** An image above max_image_size that is small on the wire. */
 export async function largeImage(): Promise<Buffer> {
     const png = await sharp({ create: { width: 3000, height: 2500, channels: 3, background: 'red' } })
