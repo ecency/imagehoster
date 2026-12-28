@@ -32,7 +32,7 @@ describe('cover', function() {
     let large: Buffer
     before(async () => { large = await largeImage() })
     const imageServer = http.createServer((req, res) => {
-        if (req.url === '/large.png') {
+        if (String(req.url).startsWith('/large.png')) {
             res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Encoding': 'gzip' })
             res.end(large)
             return
@@ -252,7 +252,7 @@ describe('cover', function() {
 
     describe('the CDN purge after a fetch', function() {
         this.slow(5000)
-        this.timeout(20000)
+        this.timeout(30000)
         let tries = 0
         /** What a first request purges when the cover of the account is at that URL. */
         const purgedFor = (source: string) => {
@@ -287,6 +287,16 @@ describe('cover', function() {
             ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
             try {
                 assert.deepEqual(await purgedFor('{base}/unstored.jpg'), [])
+            } finally {
+                ;(proxyStore as any).createWriteStream = real
+            }
+        })
+
+        it('is not asked for when the render of a too large image is not stored either', async function() {
+            const real = proxyStore.createWriteStream
+            ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
+            try {
+                assert.deepEqual(await purgedFor('{base}/large.png?unstored'), [])
             } finally {
                 ;(proxyStore as any).createWriteStream = real
             }

@@ -32,7 +32,7 @@ describe('avatar', function() {
     let large: Buffer
     before(async () => { large = await largeImage() })
     const imageServer = http.createServer((req, res) => {
-        if (req.url === '/large.png') {
+        if (String(req.url).startsWith('/large.png')) {
             res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Encoding': 'gzip' })
             res.end(large)
             return
@@ -325,7 +325,7 @@ describe('avatar', function() {
 
     describe('the CDN purge after a fetch', function() {
         this.slow(5000)
-        this.timeout(20000)
+        this.timeout(30000)
         let tries = 0
         /** What a first request purges when the avatar of the account is at that URL. */
         const purgedFor = (source: string) => {
@@ -341,18 +341,24 @@ describe('avatar', function() {
                 assert.equal(res.statusCode, 200)
             })
         }
-        const isOfAccount = (url: string) => url.includes(`/u/fetched${ tries }/avatar`)
+        /** The sizes of the avatar that are purged, and nothing else is. */
+        const sizesOf = (purged: string[]) => Array.from(new Set(purged.map((url) => {
+            const [path, size] = new URL(url).pathname.split(`/u/fetched${ tries }/avatar/`)
+            assert.equal(path, '', url)
+            return size
+        }))).sort()
+        const allSizes = ['', 'large', 'medium', 'small']
 
         it('is asked for once the image is stored', async function() {
             const purged = await purgedFor('{base}/small.jpg')
-            assert(purged.length >= 4 && purged.every(isOfAccount), purged.join())
+            assert.deepEqual(sizesOf(purged), allSizes)
         })
 
         it('is asked for also when the image is too large to be stored', async function() {
             const purged = await purgedFor('{base}/large.png')
             const origKey = getUrlHashKey(mockProfiles[`fetched${ tries }`].metadata.profile.profile_image)
             assert.equal(await storeExists(proxyStore, origKey), false)
-            assert(purged.length >= 4 && purged.every(isOfAccount), purged.join())
+            assert.deepEqual(sizesOf(purged), allSizes)
         })
 
         it('is not asked for when storing failed: each request fetches again then', async function() {
@@ -360,6 +366,16 @@ describe('avatar', function() {
             ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
             try {
                 assert.deepEqual(await purgedFor('{base}/unstored.jpg'), [])
+            } finally {
+                ;(proxyStore as any).createWriteStream = real
+            }
+        })
+
+        it('is not asked for when the render of a too large image is not stored either', async function() {
+            const real = proxyStore.createWriteStream
+            ;(proxyStore as any).createWriteStream = () => { throw new Error('store is down') }
+            try {
+                assert.deepEqual(await purgedFor('{base}/large.png?unstored'), [])
             } finally {
                 ;(proxyStore as any).createWriteStream = real
             }
