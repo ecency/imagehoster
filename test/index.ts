@@ -1,8 +1,12 @@
 import 'mocha'
 import assert from 'assert'
+import config from 'config'
 import {PrivateKey} from '@ecency/sdk/hive'
+import sharp from 'sharp'
+import {gzipSync} from 'zlib'
 
 import {rpc} from './../src/common'
+import {cdnSettings} from './../src/utils'
 
 export const testKeys = {
     foo: PrivateKey.fromSeed('foo'),
@@ -196,6 +200,33 @@ export const mockAccounts: any = {
 export function pointHealthyProfileAt(baseUrl: string) {
     mockProfiles.healthy.metadata.profile.profile_image = `${ baseUrl }/healthy-avatar.jpg`
     mockProfiles.healthy.metadata.profile.cover_image = `${ baseUrl }/healthy-cover.jpg`
+}
+
+/** The URLs purged at the CDN while `during` runs. */
+export async function purgedDuring(during: () => Promise<unknown>): Promise<string[]> {
+    const origSettings = cdnSettings.get
+    const origFetch = globalThis.fetch
+    const purged: string[] = []
+    cdnSettings.get = () => ({ token: 't', zone: 'z' })
+    globalThis.fetch = (async (_url: any, init: any) => {
+        purged.push(...JSON.parse(init.body).files)
+        return { ok: true, status: 200, json: async () => ({ success: true }) } as any
+    }) as any
+    try {
+        await during()
+    } finally {
+        cdnSettings.get = origSettings
+        globalThis.fetch = origFetch
+    }
+    return purged
+}
+
+/** An image above max_image_size that is small on the wire. */
+export async function largeImage(): Promise<Buffer> {
+    const png = await sharp({ create: { width: 3000, height: 2500, channels: 3, background: 'red' } })
+        .png({ compressionLevel: 0 }).toBuffer()
+    assert(png.length > config.get<number>('max_image_size'), 'the fixture must be above the limit')
+    return gzipSync(png)
 }
 
 export const BROKEN_AVATAR_URL = 'http://no-such-host.invalid/missing-avatar.jpg'

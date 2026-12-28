@@ -291,11 +291,17 @@ async function handleCover(ctx: KoaContext) {
       // A fallback here is the default cover's bytes, not this user's image.
       // storeImage refuses to persist it under the user's key regardless; the
       // explicit check is what keeps the purge and the log honest.
-      if (res.body.length <= Number.parseInt(config.get('max_image_size')) && !isFallbackImage(origin)) {
-        ctx.log.debug('storing original %s', origKey)
+      if (!isFallbackImage(origin)) {
         try {
-          await storeImage(origStore, origKey, origin, storeSignal())
-          // Purge Cloudflare cache for this user's cover endpoint since we fetched a new image
+          if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
+            ctx.log.debug('storing original %s', origKey)
+            await storeImage(origStore, origKey, origin, storeSignal())
+          } else {
+            ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
+          }
+          // Purge Cloudflare cache for this user's cover endpoint since we fetched a new image,
+          // also one that is too large to store. Not when storing failed: then every request
+          // fetches again, and each would empty the CDN.
           const serviceUrl = new URL(config.get('service_url'))
           purgeCache(`${serviceUrl.origin}/u/${username}/cover`)
         } catch (err) {
@@ -303,7 +309,7 @@ async function handleCover(ctx: KoaContext) {
           // Continue serving - storage failure shouldn't block response
         }
       } else {
-        ctx.log.debug('not-storing original %s (bytes=%d, kind=%s)', origKey, res.body.length, origin.kind)
+        ctx.log.debug('not-storing original %s (kind=%s)', origKey, origin.kind)
       }
     } catch (cause) {
       ctx.log.error(cause, 'Image fetch failed')
