@@ -315,7 +315,6 @@ export function base58Dec(value: string): string {
 
 export interface NeedleResponse extends http.IncomingMessage {
     body: any
-    raw: Buffer
     bytes: number
     cookies?: { [name: string]: any }
 }

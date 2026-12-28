@@ -175,15 +175,26 @@ describe('fetch size limit', function() {
         assert((peekDeadUrlTtl(url) as number) > 60 * 1000, 'the size of a file is no passing failure')
     })
 
+    it('ends the walk at a too large https version of an http image', async function() {
+        const recorded = utilsModule.fetchUrl
+        utilsModule.fetchUrl = (url: string, opts: any) =>
+            recorded(url.replace('https://localhost', 'http://localhost'), opts)
+        answers['/both.png'] = (res) => send(res, {body: imageOf(LIMIT + 1)})
+        await assertRefused('/both.png')
+        assert.equal(hits.filter((path) => path === '/both.png').length, 1, 'it is the same image')
+    })
+
     it('goes on after a copy that is too large', async function() {
-        // http:// is tried as https:// first; that answer alone says nothing about the original
-        const name = '/copy.png'
-        answers[name] = (res) => send(res, {body: png})
+        // every copy but the last one, and the original itself refuses
+        answers['/copy.png'] = (res) => { res.writeHead(403); res.end() }
         utilsModule.fetchUrl = async (url: string, opts: any) => {
-            if (url.startsWith('https://localhost')) { throw new utilsModule.BodyTooLargeError(LIMIT) }
-            return realFetchUrl(url, opts)
+            if (new URL(url).hostname === 'localhost') { return realFetchUrl(url.replace('https:', 'http:'), opts) }
+            mirrors.push(url)
+            if (!url.startsWith('https://wsrv.nl/')) { throw new utilsModule.BodyTooLargeError(LIMIT) }
+            return {statusCode: 200, headers: {}, body: png}
         }
-        assert.equal((await fetch(name)).isFallback, false)
+        assert.equal((await fetch('/copy.png')).isFallback, false)
+        assert(mirrors.length > 1, 'a copy says nothing about the next one')
     })
 
     it('fails at once when the answer ends early', async function() {

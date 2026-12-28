@@ -380,11 +380,11 @@ export async function fetchImageWithFallbacks(
                 if (e instanceof BodyTooLargeError) {
                     ctxLog.warn({ candidate: redactUrlForLog(candidate), reason: (e as Error).name }, 'Answer too large')
                     // The mirrors get their copy from the original, so a too large
-                    // original ends the walk. Unlike an aborted chain this is
-                    // negative-cached: the next request would only download it up
-                    // to the limit again. A too large copy says nothing about the
-                    // candidates after it.
-                    if (candidate === urlString) { break }
+                    // original, or its https version, ends the walk. Unlike an aborted
+                    // chain this is negative-cached: the next request would only
+                    // download it up to the limit again. A too large copy says nothing
+                    // about the candidates after it.
+                    if (candidate === urlString || candidate === speculativeHttpsUrl) { break }
                     continue
                 }
                 if (candidate !== speculativeHttpsUrl && !isTerminalError(e)) {
