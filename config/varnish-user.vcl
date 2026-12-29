@@ -175,11 +175,15 @@ sub vcl_backend_response {
             set beresp.http.Cache-Control = "public,max-age=120,s-maxage=3600";
         }
     }
-    # Everything else (blur placeholders, etc): cache for 24h.
+    # Everything else (blur placeholders, etc): as long as the backend says, at
+    # most 24h. A blur of the default image (2 minutes) or of a temporary picture
+    # (1 hour) must not outlive that, so it gets a short grace too.
     # Note: proxy/upload requests are passed in vcl_recv so this TTL is
     # only used for non-avatar/cover URLs that Varnish actually caches.
-    else {
+    else if (beresp.ttl > 24h) {
         set beresp.ttl = 24h;
+    } else {
+        set beresp.grace = 120s;
     }
 }
 sub vcl_synth {

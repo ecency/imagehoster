@@ -9,7 +9,7 @@ import {PassThrough} from 'stream'
 
 import {app} from './../src/app'
 import * as common from './../src/common'
-import {DEFAULT_FALLBACK_IMAGE_URL, SERVICE_BASE_URL, STORE_OP_TIMEOUT_MS} from './../src/constants'
+import {DEFAULT_FALLBACK_IMAGE_URL, SERVE_READ_TIMEOUT_MS, SERVICE_BASE_URL, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './../src/constants'
 import * as utils from './../src/utils'
 import {base58Enc, getUrlHashKey, readStream, storeExists, storeRemove, storeWrite} from './../src/utils'
 import {mockProfiles, purgedDuring} from './index'
@@ -79,7 +79,7 @@ describe('stalled object store', function() {
     const NEVER = Infinity
     /** Makes a store answer after a while, or NEVER. `state` tells what became of the calls. */
     const slow = (store: any, delays: {exists?: number, read?: number}, holds?: {key: string, bytes: Buffer}) => {
-        const state = {since: [] as number[], signals: [] as AbortSignal[], reads: [] as PassThrough[]}
+        const state = {since: [] as number[], signals: [] as AbortSignal[], reads: [] as PassThrough[], ended: [] as number[]}
         const {exists, createReadStream} = store
         undos.push(() => { store.exists = exists; store.createReadStream = createReadStream })
         const after = (ms: number | undefined, fn: () => void) => { if (ms !== NEVER) { setTimeout(fn, ms || 0) } }
@@ -92,6 +92,7 @@ describe('stalled object store', function() {
         store.createReadStream = () => {
             const out = new PassThrough()
             state.reads.push(out)
+            out.once('close', () => state.ended.push(Date.now()))
             after(delays.read, () => { if (!out.destroyed) { out.end(holds!.bytes) } })
             return out
         }
@@ -327,6 +328,40 @@ describe('stalled object store', function() {
             assert.equal((await ask()).headers['content-type'], 'image/avif', 'the upgrade works once the store does')
         })
     }
+
+    it('gives an AVIF upgrade one short wait for the lookup and the read together', async function() {
+        const {key, request} = upload()
+        const large = await sharp({create: {width: 900, height: 700, channels: 3, background: '#2266aa'}}).png().toBuffer()
+        await storeWrite(common.uploadStore, key, large)
+        const ask = () => needle('get', `${ request }?width=800&mode=fit&format=match`, null, {headers: {accept: 'image/avif,image/webp,*/*'}})
+        assert.equal((await ask()).headers['content-type'], 'image/webp', 'WebP first')
+        const state = slow(common.uploadStore, {exists: 60, read: NEVER}, {key, bytes: large})
+        assert.equal((await ask()).headers['content-type'], 'image/webp')
+        assert.equal(state.since.length, 1, 'the store is not asked twice whether it holds the original')
+        assert.equal(state.reads.length, 1)
+        assert(state.ended[0] - state.since[0] < STORE_LOOKUP_WAIT_MS + 50, `gave up ${ state.ended[0] - state.since[0] }ms after the first question`)
+    })
+
+    it('waits for the store when another source answers /p/ with a format that route does not take', async function() {
+        const {url, key, request} = external()
+        slow(patchedCommon.retentionStore, {read: STORE_OP_TIMEOUT_MS + 250}, {key, bytes: stored})
+        const tiff = await sharp({create: {width: 64, height: 64, channels: 3, background: '#ff0000'}}).tiff().toBuffer()
+        sources[url] = async () => ok(tiff)
+        assert.equal(await widthOf((await needle('get', request)).body), 40, 'the archived image, not the default one')
+    })
+
+    it('lets any picture the renderer can read win for an avatar', async function() {
+        const url = `https://stalled.example.com/tiff-late-${ Date.now() }`
+        mockProfiles.stalledtifflate = {...mockProfiles.foo, name: 'stalledtifflate', metadata: {profile: {profile_image: url}}}
+        undos.push(() => { delete mockProfiles.stalledtifflate })
+        const tiff = await sharp({create: {width: 64, height: 64, channels: 3, background: '#ff0000'}}).tiff().toBuffer()
+        const state = slow(patchedCommon.retentionStore, {read: NEVER}, {key: getUrlHashKey(url), bytes: stored})
+        sources[url] = async () => ok(tiff)
+        const res = await needle('get', `http://localhost:${ port }/u/stalledtifflate/avatar/64`)
+        const {channels} = await sharp(res.body).stats()
+        assert(channels[0].mean > 240 && channels[1].mean < 20, 'the avatar, not the default one')
+        assert(state.ended[0] - state.since[0] < SERVE_READ_TIMEOUT_MS - 200, 'the read is stopped when the avatar is there, not when its time is up')
+    })
 
     it('answers an AVIF upgrade of an external image with the stored WebP, without a fetch, when the archive stalls', async function() {
         const {url, request} = external()

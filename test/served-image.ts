@@ -71,9 +71,12 @@ describe('served image', function() {
         assert.equal(cacheControlFor(through, 'public,max-age=31536000,immutable'), PASSTHROUGH_CACHE_CONTROL)
         assert.equal(PASSTHROUGH_CACHE_CONTROL, 'public,max-age=3600')
         // but its own validator, or a client holding it would be told "not modified" by the real variant later
-        assert.equal(etagFor(through, key), passthroughEtag(key))
-        assert.notEqual(etagFor(through, key), etagFor(real, key, Buffer.from('x'), 1))
-        assert.notEqual(etagFor(through, key), etagFor(placeholder, key))
+        const bytes = Buffer.from('x')
+        const tag = etagFor(through, key, bytes, 1)
+        assert.equal(tag, passthroughEtag(key, bytes, 1))
+        assert.notEqual(tag, etagFor(real, key, bytes, 1))
+        assert.notEqual(tag, etagFor(placeholder, key))
+        assert.notEqual(tag, etagFor(through, key, Buffer.from('y'), 1), 'two sources may answer with different pictures')
     })
 
     it('refuses to persist a placeholder or a passthrough and persists a real image', async function() {

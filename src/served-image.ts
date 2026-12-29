@@ -169,8 +169,9 @@ export function fallbackEtag(imageKey: string): string {
     return etag(imageKey + '|fallback')
 }
 
-export function passthroughEtag(imageKey: string): string {
-    return etag(imageKey + '|passthrough')
+/** Of the bytes too: two sources may answer the same key with different pictures. */
+export function passthroughEtag(imageKey: string, head: Buffer, size: number): string {
+    return realEtag(imageKey + '|passthrough', head, size)
 }
 export function busyEtag(imageKey: string): string {
     return etag(imageKey + '|busy')
@@ -214,12 +215,11 @@ export function realEtag(imageKey: string, head: Buffer, size: number): string {
 export function etagFor(image: {kind: Provenance}, imageKey: string, head?: Buffer, size?: number): string {
     switch (image.kind) {
         case 'fallback': return fallbackEtag(imageKey)
-        case 'passthrough': return passthroughEtag(imageKey)
         case 'busy': return busyEtag(imageKey)
         // a stand-in is the stored WebP variant itself, so it validates as that
         default:
             if (!head || size === undefined) { throw new Error('a real variant needs its leading bytes and size for a validator') }
-            return realEtag(imageKey, head, size)
+            return image.kind === 'passthrough' ? passthroughEtag(imageKey, head, size) : realEtag(imageKey, head, size)
     }
 }
 

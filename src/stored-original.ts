@@ -1,10 +1,11 @@
 /** Originals from our own stores, for the handlers that can also fetch them. */
 
 import {AbstractBlobStore} from 'abstract-blob-store'
-import {budgetSignal, SERVE_READ_TIMEOUT_MS, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './constants'
+import Sharp from 'sharp'
+import {budgetSignal, MAX_INPUT_PIXELS, SERVE_READ_TIMEOUT_MS, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './constants'
 import {fetchImageWithFallbacks, OptionalFetchError} from './fetch-image'
 import {fallbackImage, passthroughImage, realImage, ServedImage} from './served-image'
-import {AcceptedContentTypes, mimeMagic, readStream, storeExistsBounded} from './utils'
+import {readStream, storeExistsBounded} from './utils'
 
 /** A store that may hold the original, and what the log calls it there. */
 export interface Place {
@@ -51,6 +52,10 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | typeof LA
     }
 }
 
+/** Whether the renderer can read these bytes: all that an avatar or a cover asks of its source. */
+const readable = (bytes: Buffer) =>
+    Sharp(bytes, {failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS}).metadata().then(() => true, () => false)
+
 /**
  * The original from the first place that holds it, or from `fetch` when none does.
  *
@@ -66,7 +71,7 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | typeof LA
  * over. For the same reason a failed fetch marks the URL as dead only when no place
  * says that it holds the original.
  */
-export async function originalOrFetch({places, key, deadlineAt, log, fetch, check, impatient}: {
+export async function originalOrFetch({places, key, deadlineAt, log, fetch, check, isPicture = readable, upgrade}: {
     places: Place[]
     key: string
     deadlineAt: number
@@ -74,14 +79,18 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
     fetch: (options: FetchOptions) => Promise<Fetched>
     /** Throws when the stored bytes are not usable: they then count as not stored. */
     check?: (bytes: Buffer, place: Place) => Promise<void>
-    /** The caller has another answer ready: a store that is late is an OptionalFetchError. */
-    impatient?: boolean
+    /** Whether fetched bytes are good enough to win over a store that is late. */
+    isPicture?: (bytes: Buffer) => Promise<boolean>
+    /**
+     * The caller has another answer ready, and has asked the places already: a read
+     * that is not done `until` then is an OptionalFetchError.
+     */
+    upgrade?: {place: Place | 'none', until: number}
 }): Promise<Original> {
     const stop = new AbortController()
     let place: Place | 'none' | 'unknown' | undefined
-    const lookup = findPlace(
-        places, key, impatient ? Math.min(deadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS) : deadlineAt, log, stop.signal,
-    ).then((found) => place = found)
+    const lookup = (upgrade ? Promise.resolve(upgrade.place) : findPlace(places, key, deadlineAt, log, stop.signal))
+        .then((found) => place = found)
     const fetchedImage = ({res, isFallback}: Fetched): ServedImage => {
         if (isFallback) { return fallbackImage(res.body, 'every mirror failed, default substituted') }
         return place === 'none' ? realImage(res.body) : passthroughImage(res.body, 'fetched while a store may hold the original')
@@ -102,8 +111,8 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
     // A lookup takes milliseconds, so it gets a short wait. A place that said yes is
     // worth the longer one: the other sources of an image we keep are often gone.
     let first: Original | typeof place | typeof LATE = await within(lookup, STORE_LOOKUP_WAIT_MS)
-    if (first !== LATE) { first = await within(read, impatient ? STORE_LOOKUP_WAIT_MS : STORE_OP_TIMEOUT_MS) }
-    if (impatient && (first === LATE || place === 'unknown')) {
+    if (first !== LATE) { first = await within(read, upgrade ? upgrade.until - Date.now() : STORE_OP_TIMEOUT_MS) }
+    if (upgrade && first === LATE) {
         stop.abort()
         throw new OptionalFetchError(false)
     }
@@ -122,11 +131,9 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
         if (!(err instanceof OptionalFetchError)) { log.warn({err: (err as Error).message, key}, 'fetch next to a late store failed') }
         return undefined
     })
-    // A dead host may well answer 200 with a page: anything that is not known to be
-    // an image only counts when the store has nothing
-    const picture = walk.then(async (fetched) =>
-        fetched && AcceptedContentTypes.includes((await mimeMagic(fetched.res.body)).toLowerCase()) ? fetched : undefined
-    ).catch(() => undefined)
+    // a dead host may well answer 200 with a page: that only counts when the store has nothing
+    const picture = walk.then(async (fetched) => fetched && await isPicture(fetched.res.body) ? fetched : undefined)
+        .catch(() => undefined)
     const answer = await Promise.race([read, picture]) || await read || await walk
     stop.abort()
     if (!answer) {

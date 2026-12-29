@@ -651,6 +651,8 @@ async function handleProxy(ctx: KoaContext) {
     }
     let avifStandIn = false
     let avifUpgrade = false
+    // where the upgrade finds its original, and how long it may take to read it
+    let upgrade: Parameters<typeof originalOrFetch>[0]['upgrade']
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
         negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
     })) {
@@ -673,7 +675,9 @@ async function handleProxy(ctx: KoaContext) {
             if (sibling && !isStillWebp(sibling.head)) {
                 decision = 'stored-final'
             } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow()) {
-                const place = await findPlace(places, origKey, Math.min(fetchDeadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS), ctx.log)
+                const until = Math.min(fetchDeadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS)
+                const place = await findPlace(places, origKey, until, ctx.log)
+                if (place !== 'unknown') { upgrade = {place, until} }
                 if (typeof place === 'object') {
                     decision = 'render-avif'
                 } else if (place === 'none' && !usesUploadStore && !substitution && beginUpgradeFetch(origKey)) {
@@ -848,7 +852,8 @@ async function handleProxy(ctx: KoaContext) {
         original = await originalOrFetch({
             places, key: origKey, deadlineAt: fetchDeadlineAt, log: ctx.log,
             // the stored WebP answers when the original is late
-            impatient: avifUpgrade,
+            upgrade: avifUpgrade ? upgrade : undefined,
+            isPicture: async (bytes) => AcceptedContentTypes.includes((await mimeMagic(bytes)).toLowerCase()),
             // Validate stored data is actually an image — stale error pages or
             // truncated responses may have been cached by a previous request
             check: async (bytes, {store}) => {
