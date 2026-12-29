@@ -263,7 +263,7 @@ describe('proxy', function() {
                 assert.equal(res.body.length, corrupt.length, 'the original bytes are handed through')
                 assert.ok(Buffer.from(res.body).equals(corrupt), 'byte for byte')
                 assert.equal(res.headers['cache-control'], 'public,max-age=3600', 'a passthrough is fresh for an hour, not a year')
-                assert.equal(res.headers.etag, passthroughEtag(key))
+                assert.equal(res.headers.etag, passthroughEtag(key, res.body, res.body.length))
                 assert.notEqual(res.headers.etag, realEtag(key, res.body, res.body.length), 'a passthrough must not wear the variant ETag')
                 assert.equal(await storeExists(proxyStore, key), false, 'a passthrough must not be stored as the variant')
                 // a client holding the passthrough is not told it is current
@@ -294,7 +294,7 @@ describe('proxy', function() {
                 const first = await needle('get', url, null, {headers: {accept: 'image/jpeg'}})
                 assert.equal(first.statusCode, 200)
                 assert.equal(first.headers['content-type'], 'image/avif', 'stored bytes handed back unconverted')
-                assert.equal(first.headers.etag, passthroughEtag(key))
+                assert.equal(first.headers.etag, passthroughEtag(key, first.body, first.body.length))
                 assert.equal(first.headers['cache-control'], 'public,max-age=3600')
                 gate.runEncode = realRunEncode
                 const recovered = await needle('get', url, null,
@@ -324,7 +324,7 @@ describe('proxy', function() {
                 assert.equal(first.statusCode, 200)
                 const originalWidth = (await sharp(path.resolve(__dirname, 'test.jpg')).metadata()).width
                 assert.equal((await sharp(first.body).metadata()).width, originalWidth, 'the unresized original was handed through')
-                assert.equal(first.headers.etag, passthroughEtag(key))
+                assert.equal(first.headers.etag, passthroughEtag(key, first.body, first.body.length))
                 assert.equal(await storeExists(proxyStore, key), false, 'a passthrough is not stored as the variant')
                 gate.runEncode = realRunEncode
                 const recovered = await needle('get', url, null, {headers: {'if-none-match': first.headers.etag as string}})
@@ -433,7 +433,7 @@ describe('proxy', function() {
                 const storedRaw = await storeExists(proxyStore, key)
                     && (await sharp(await readStream(proxyStore.createReadStream(key))).metadata()).format === 'heif'
                 assert.equal(storedRaw, false, 'the raw HEIC container must never be stored under the variant key')
-                if (!decodes) { assert.equal(res.headers.etag, passthroughEtag(key)) }
+                if (!decodes) { assert.equal(res.headers.etag, passthroughEtag(key, res.body, res.body.length)) }
             } finally {
                 try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
             }
@@ -523,7 +523,7 @@ describe('proxy', function() {
                     assert.equal((await sharp(res.body).metadata()).width, 90, 'and the repaired render is served')
                     assert.equal(await storeExists(proxyStore, key), true, 'and stored in its place')
                 } else {
-                    assert.equal(res.headers.etag, passthroughEtag(key), 'without a decoder the original is a passthrough')
+                    assert.equal(res.headers.etag, passthroughEtag(key, res.body, res.body.length), 'without a decoder the original is a passthrough')
                 }
             } finally {
                 try { await storeRemove(proxyStore, key) } catch (_e) { /* best effort */ }
@@ -549,7 +549,8 @@ describe('proxy', function() {
             const elapsed = Date.now() - t0
             assert.equal(res.statusCode, 200)
             assert.equal((await sharp(res.body).metadata()).width, 100, 'the fetch path served the real image')
-            assert.equal(res.headers['cache-control'], 'public,max-age=31536000,immutable')
+            // not for a year: that store may hold the original of a source that now shows something else (#99)
+            assert.equal(res.headers['cache-control'], 'public,max-age=3600')
             assert(hung >= 1, 'the stalled lookup was attempted')
             // store_op_timeout_ms is 300 in the test config: one bounded wait, then the fetch
             assert(elapsed < 3000, `request took ${ elapsed }ms; the stalled lookup must cost at most one store budget`)

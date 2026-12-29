@@ -414,10 +414,10 @@ describe('utils', function() {
             assert.equal((await p).toString(), 'bytes')
         })
 
-        it('storeExistsBounded treats a timeout and an error as absent', async function() {
-            assert.equal(await storeExistsBounded(hangingStore, 'k', AbortSignal.timeout(50), quiet, 'test'), false)
+        it('storeExistsBounded tells a timeout and an error from a no', async function() {
+            assert.equal(await storeExistsBounded(hangingStore, 'k', AbortSignal.timeout(50), quiet, 'test'), undefined)
             const failing: any = { exists: (_o: any, done: any) => done(new Error('boom')) }
-            assert.equal(await storeExistsBounded(failing, 'k', AbortSignal.timeout(1000), quiet, 'test'), false)
+            assert.equal(await storeExistsBounded(failing, 'k', AbortSignal.timeout(1000), quiet, 'test'), undefined)
             const present: any = { exists: (_o: any, done: any) => done(null, true) }
             assert.equal(await storeExistsBounded(present, 'k', AbortSignal.timeout(1000), quiet, 'test'), true)
         })

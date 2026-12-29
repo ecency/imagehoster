@@ -193,6 +193,39 @@ describe('S3BlobStore', function() {
         })
     })
 
+    describe('readClient', function() {
+        it('waits for a slow GET with one request, while HEAD keeps the shared floor', async function() {
+            this.timeout(5000)
+            // An object that is stuck for longer than the shared floor allows (#99)
+            const seen: string[] = []
+            const endpoint = http.createServer((req, res) => {
+                seen.push(req.method!)
+                setTimeout(() => { res.writeHead(200, {'Content-Length': 4}); res.end(req.method === 'HEAD' ? undefined : 'late') }, 400)
+            })
+            await new Promise<void>((resolve) => endpoint.listen(0, '127.0.0.1', () => resolve()))
+            const make = (requestTimeout: number) => new S3Client({
+                endpoint: `http://127.0.0.1:${ (endpoint.address() as any).port }`,
+                region: 'us-east-1', credentials: {accessKeyId: 'test', secretAccessKey: 'test'},
+                forcePathStyle: true, maxAttempts: 2,
+                requestHandler: s3RequestHandlerOptions({connectionTimeout: 500, requestTimeout}),
+            })
+            const client = make(100)
+            const readClient = make(2000)
+            const store = new S3BlobStore({client, readClient, bucket: 'b'})
+            try {
+                const bytes = await readStream(store.createReadStream({key: 'k', signal: AbortSignal.timeout(2000)}))
+                assert.equal(bytes.toString(), 'late')
+                assert.deepEqual(seen, ['GET'], 'the first request is the one that is answered')
+                await assert.rejects(new Promise((resolve, reject) => store.exists('k', (err, found) => err ? reject(err) : resolve(found))))
+            } finally {
+                client.destroy()
+                readClient.destroy()
+                endpoint.closeAllConnections()
+                await new Promise<void>((resolve) => endpoint.close(() => resolve()))
+            }
+        })
+    })
+
     describe('read stream after the consumer gave up', function() {
         it('does not pipe a late GET body into a destroyed stream', async function() {
             let bodyDestroyed = false

@@ -21,7 +21,7 @@ import {
     FETCH_DEFAULT_WALL_MS,
     MAX_CACHED_ORIGINAL_SIZE,
     MAX_INPUT_PIXELS,
-    budgetSignal, STORE_OP_TIMEOUT_MS,
+    budgetSignal, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS,
 } from './constants'
 import {APIError} from './error'
 import {serveOrBuildFallbackImage} from './fallback'
@@ -33,6 +33,7 @@ import {renderAnimatedVariant} from './animated'
 import {clientGoneSignal, encodeLimitStats, encodeNeedsSlot, isEncodeAborted, isEncodeShed, runEncode} from './encode-limit'
 import {fetchImageWithFallbacks, OptionalFetchError} from './fetch-image'
 import {captureImageFailure} from './sentry'
+import {findPlace, Original, originalOrFetch, Place} from './stored-original'
 import {applyGuardDecision, checkVariantWalk, formatQueryValue, Reservation, settleReservation} from './variant-guard'
 import {
     AcceptedContentTypes,
@@ -48,7 +49,6 @@ import {
     isBlacklistedUrl,
     mimeMagic,
     needsMatchFallback,
-    NeedleResponse,
     OutputFormat,
     isInternalProxyUrl,
     isInternalUploadUrl,
@@ -58,8 +58,6 @@ import {
     readStream,
     ScalingMode,
     isStoreAbort,
-    storeExists,
-    storeExistsBounded,
     storeRemove,
     storeStat,
     storeStatBounded,
@@ -81,7 +79,7 @@ if (!Number.isFinite(MAX_IMAGE_SIZE)) {
 /**
  * Whether a freshly fetched original is worth persisting in the proxy cache.
  *
- * Fallback bytes must never be written (they would poison the key), and the
+ * Only a real image may be written (anything else would poison the key), and the
  * upload/esteem-legacy stores are archives we only read from here. Beyond that
  * the original is optional: it exists purely so a later request for a different
  * size or format can re-render without a second upstream fetch, so oversized
@@ -93,7 +91,7 @@ export function shouldCacheOriginal(
     opts: {image: {kind: Provenance}, usesUploadStore: boolean, isLegacy: boolean},
     cap: number = MAX_CACHED_ORIGINAL_SIZE,
 ): boolean {
-    if (opts.image.kind === 'fallback' || opts.usesUploadStore || opts.isLegacy) { return false }
+    if (opts.image.kind !== 'real' || opts.usesUploadStore || opts.isLegacy) { return false }
     // A cap of 0 means "never cache originals". Checked before the comparison
     // because `0 <= 0` would otherwise let a zero-byte body through.
     if (cap <= 0) { return false }
@@ -140,11 +138,6 @@ export function isPoisonedVariant(mimeType: string): boolean {
     const t = mimeType.toLowerCase()
     return t === 'image/heif' || t === 'image/heic'
 }
-
-const fromFetch = (result: {res: NeedleResponse, isFallback: boolean}): ServedImage =>
-    result.isFallback
-        ? fallbackImage(result.res.body, 'every mirror failed, default substituted')
-        : realImage(result.res.body)
 
 // Public proxy hosts that old post bodies wrapped around img.esteem.ws URLs
 // (e.g. https://steemitimages.com/500x0/https://img.esteem.ws/abc.jpg)
@@ -634,12 +627,19 @@ async function handleProxy(ctx: KoaContext) {
     // WebP first (#94): a negotiated AVIF variant that is not stored is answered
     // with the WebP variant, rendered now if need be, short-lived, so the AVIF
     // encode is spent only on sizes that are asked for again. See webpFirstForAvif.
-    // the render path reads the original from these stores, in this order, before
-    // it would fetch upstream (see "check if we have the original" below)
-    const originalAtHand = async () =>
-        await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original')
-        || (!usesUploadStore && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original'))
-        || (!!retentionStore && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original'))
+    // esteem-legacy originals are authoritative and unrefetchable: ignorecache/
+    // invalidate still re-derives variants but never bypasses the stored original
+    const bypassStoredOriginal = shouldBypassCache && !isEsteemLegacy
+    // Where the original may be kept, in the order the stores are asked before it
+    // would be fetched upstream. The last two are archives, not caches: they are
+    // asked whenever the first does not have it or is bypassed, and cache-bypass
+    // flags never skip them (there is no live origin to refetch from).
+    const places: Place[] = []
+    if (!bypassStoredOriginal) { places.push({store: origStore, what: 'original'}) }
+    // rescued dead-origin originals, under the same derived key
+    if (!usesUploadStore) { places.push({store: uploadStore, what: 'rescued original'}) }
+    // originals migrated off local disk
+    if (retentionStore) { places.push({store: retentionStore, what: 'retention original'}) }
     const readStoredWebp = async () => {
         const signal = storeSignal()
         try {
@@ -651,6 +651,8 @@ async function handleProxy(ctx: KoaContext) {
     }
     let avifStandIn = false
     let avifUpgrade = false
+    // where the upgrade finds its original, and how long it may take to read it
+    let upgrade: Parameters<typeof originalOrFetch>[0]['upgrade']
     if (!variantStat.exists && webpSiblingKey && webpFirstForAvif({
         negotiated, options, bypassCache: shouldBypassCache, legacy: isLegacy, takesWebp: supportsWebP(acceptHeader),
     })) {
@@ -673,9 +675,12 @@ async function handleProxy(ctx: KoaContext) {
             if (sibling && !isStillWebp(sibling.head)) {
                 decision = 'stored-final'
             } else if (sibling && !upgradeGaveUp && encoderProbe.freeNow()) {
-                if (await originalAtHand()) {
+                const until = Math.min(fetchDeadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS)
+                const place = await findPlace(places, origKey, until, ctx.log)
+                if (place !== 'unknown') { upgrade = {place, until} }
+                if (typeof place === 'object') {
                     decision = 'render-avif'
-                } else if (!usesUploadStore && !substitution && beginUpgradeFetch(origKey)) {
+                } else if (place === 'none' && !usesUploadStore && !substitution && beginUpgradeFetch(origKey)) {
                     // too large to store, or pruned: worth one optional fetch (#96)
                     (ctx.state as UpgradeState).upgradeFetch = origKey
                     decision = 'render-avif'
@@ -838,115 +843,73 @@ async function handleProxy(ctx: KoaContext) {
         (ctx.state as GuardState).variantGuard = {hold: guard.hold, stored: false, legacy: isLegacy}
     }
 
-    // check if we have the original
+    // the original: from a store, or fetched when none has it or answers in time
     let origin: ServedImage
     let origFromCache = false
-    // esteem-legacy originals are authoritative and unrefetchable: ignorecache/
-    // invalidate still re-derives variants but never bypasses the stored original
-    const bypassStoredOriginal = (options.ignorecache || options.invalidate) && !isEsteemLegacy
-    // Rescued dead-origin originals are archived in the upload store under the
-    // same derived key. The archive is an origin, not a cache: it is consulted
-    // whenever the proxy-store original is absent or bypassed, and cache-bypass
-    // flags never skip it (there is no live origin to refetch from).
     let servingStore = origStore
-    let haveOriginal = await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original') && !bypassStoredOriginal
-    if (!haveOriginal && !usesUploadStore
-        && await storeExistsBounded(uploadStore, origKey, storeSignal(), ctx.log, 'rescued original')) {
-        servingStore = uploadStore
-        haveOriginal = true
-        ctx.tag({rescued_original: true})
-    }
-    // Retention archive: same contract as the upload store above — an origin,
-    // not a cache — for originals migrated off local disk. A backend outage here
-    // must not fail the request: fall through to the normal fetch path.
-    if (!haveOriginal && retentionStore
-        && await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original')) {
-        servingStore = retentionStore
-        haveOriginal = true
-        ctx.tag({retention_original: true})
-    }
-    if (haveOriginal) {
-        origFromCache = true
-        ctx.tag({store: 'original'})
-        let res: NeedleResponse
-        try {
-            const readSignal = storeSignal()
-            origin = worstOf(realImage(await readStream(
-                servingStore.createReadStream({ key: origKey, signal: readSignal } as any), readSignal)), substitution)
-            contentType = await mimeMagic(origin.bytes)
+    let original: Original
+    try {
+        original = await originalOrFetch({
+            places, key: origKey, deadlineAt: fetchDeadlineAt, log: ctx.log,
+            // the stored WebP answers when the original is late
+            upgrade: avifUpgrade ? upgrade : undefined,
             // Validate stored data is actually an image — stale error pages or
             // truncated responses may have been cached by a previous request
-            if (!AcceptedContentTypes.includes(contentType.toLowerCase())) {
-                ctx.log.warn({ contentType, origKey, urlString }, 'stored original has invalid content type')
+            check: async (bytes, {store}) => {
+                const type = await mimeMagic(bytes)
+                if (AcceptedContentTypes.includes(type.toLowerCase())) { return }
+                ctx.log.warn({ contentType: type, origKey, urlString }, 'stored original has invalid content type')
                 // Archive stores (uploads, retention) hold irreplaceable originals —
                 // never delete from them here
-                if (!isArchiveStore(servingStore)) {
-                    try { await storeRemove(servingStore, origKey) } catch (_e) { /* best effort */ }
+                if (!isArchiveStore(store)) {
+                    try { await storeRemove(store, origKey) } catch (_e) { /* best effort */ }
                 }
-                throw new Error('Invalid stored content type: ' + contentType)
-            }
-        } catch (err) {
-            if (avifUpgrade) { throw new AvifUpgradeFallback('stored original unreadable') }
-            ctx.tag({url: urlString})
-            ctx.log.error({ err, urlString }, 'storeExist read / mimeMagic failed')
-            const result = await fetchImageWithFallbacks(
-                urlString,
-                urlParams,
-                'EcencyProxy/1.0 (+https://github.com/ecency)',
-                DefaultAvatar,
-                ctx.log,
-                { skipNegativeCache: !!options.invalidate, deadlineAt: fetchDeadlineAt }
-            )
-            res = result.res
-            origin = worstOf(fromFetch(result), substitution)
-            if (shouldCacheOriginal(res.body.length, {image: origin, usesUploadStore, isLegacy})) {
-                ctx.log.debug('storing original readStream catch %s', origKey)
-                try {
-                    await storeImage(origStore, origKey, origin, storeSignal())
-                } catch (err) {
-                    ctx.log.error({ err, origKey }, 'failed to store original proxy image (readStream catch)')
-                    // Continue serving - storage failure shouldn't block response
+                throw new Error('Invalid stored content type: ' + type)
+            },
+            fetch: (fetchOptions) => {
+                // gone since the check above, with no fetch claimed for it
+                if (avifUpgrade && (ctx.state as UpgradeState).upgradeFetch === undefined) {
+                    throw new AvifUpgradeFallback('original not at hand')
                 }
-            } else {
-                ctx.log.debug('not-storing original %s (upload=%s, kind=%s, legacy=%s, bytes=%d, cap=%d)',
-                    origKey, usesUploadStore, origin.kind, isLegacy, res.body.length, MAX_CACHED_ORIGINAL_SIZE)
-            }
-            contentType = await mimeMagic(origin.bytes)
+                return fetchImageWithFallbacks(
+                    urlString,
+                    urlParams,
+                    'EcencyProxy/1.0 (+https://github.com/ecency)',
+                    DefaultAvatar,
+                    ctx.log,
+                    {
+                        skipNegativeCache: !!options.invalidate,
+                        ...fetchOptions,
+                        ...(avifUpgrade ? {
+                            deadlineAt: Math.min(fetchDeadlineAt, Date.now() + AVIF_UPGRADE_FETCH_MS),
+                            optional: true,
+                            rememberDead: false,
+                        } : {}),
+                    }
+                )
+            },
+        })
+    } catch (err) {
+        if (err instanceof AvifUpgradeFallback) { throw err }
+        if (avifUpgrade) {
+            // a URL skipped as recently dead cost nothing and says nothing new
+            throw new AvifUpgradeFallback('original not fetched', !(err instanceof OptionalFetchError) || err.attempted)
         }
+        ctx.log.error({ err, urlString }, 'fetchImageWithFallbacks failed')
+        captureImageFailure('all_fallbacks_failed', ctx, { urlString, error: String(err) })
+        throw new APIError({ code: APIError.Code.InvalidImage, info: { fallback: 'true' } })
+    }
+    origin = worstOf(original.image, substitution)
+    contentType = await mimeMagic(origin.bytes)
+    if (original.place) {
+        const {store, what} = original.place
+        origFromCache = true
+        servingStore = store
+        ctx.tag({store: 'original'})
+        if (what === 'rescued original') { ctx.tag({rescued_original: true}) }
+        if (what === 'retention original') { ctx.tag({retention_original: true}) }
     } else {
-        // gone since the check above, with no fetch claimed for it
-        if (avifUpgrade && (ctx.state as UpgradeState).upgradeFetch === undefined) {
-            throw new AvifUpgradeFallback('original not at hand')
-        }
         ctx.tag({ store: 'fetch' })
-
-        let res: NeedleResponse
-        try {
-            const result = await fetchImageWithFallbacks(
-                urlString,
-                urlParams,
-                'EcencyProxy/1.0 (+https://github.com/ecency)',
-                DefaultAvatar,
-                ctx.log,
-                {
-                    skipNegativeCache: !!options.invalidate,
-                    deadlineAt: avifUpgrade ? Math.min(fetchDeadlineAt, Date.now() + AVIF_UPGRADE_FETCH_MS) : fetchDeadlineAt,
-                    optional: avifUpgrade,
-                }
-            )
-            res = result.res
-            origin = worstOf(fromFetch(result), substitution)
-        } catch (err) {
-            if (avifUpgrade) {
-                // a URL skipped as recently dead cost nothing and says nothing new
-                throw new AvifUpgradeFallback('original not fetched', !(err instanceof OptionalFetchError) || err.attempted)
-            }
-            ctx.log.error({ err, urlString }, 'fetchImageWithFallbacks failed')
-            captureImageFailure('all_fallbacks_failed', ctx, { urlString, error: String(err) })
-            throw new APIError({ code: APIError.Code.InvalidImage, info: { fallback: 'true' } })
-        }
-
-        contentType = await mimeMagic(origin.bytes)
         contentType = contentType.toLowerCase()
 
         if (!AcceptedContentTypes.includes(contentType)) {
@@ -974,7 +937,7 @@ async function handleProxy(ctx: KoaContext) {
 
         // an upgrade keeps only its AVIF: these bytes are not proven decodable yet,
         // and stored they would replace what other sizes would fetch
-        if (!avifUpgrade && shouldCacheOriginal(res.body.length, {image: origin, usesUploadStore, isLegacy})) {
+        if (!avifUpgrade && shouldCacheOriginal(origin.bytes.length, {image: origin, usesUploadStore, isLegacy})) {
             ctx.log.debug('storing original image %s', origKey)
             try {
                 await storeImage(origStore, origKey, origin, storeSignal())
@@ -984,7 +947,7 @@ async function handleProxy(ctx: KoaContext) {
             }
         } else {
             ctx.log.debug('not-storing original %s (upload=%s, kind=%s, legacy=%s, bytes=%d, cap=%d)',
-                origKey, usesUploadStore, origin.kind, isLegacy, res.body.length, MAX_CACHED_ORIGINAL_SIZE)
+                origKey, usesUploadStore, origin.kind, isLegacy, origin.bytes.length, MAX_CACHED_ORIGINAL_SIZE)
         }
     }
 
