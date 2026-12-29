@@ -79,12 +79,13 @@ describe('stalled object store', function() {
     const NEVER = Infinity
     /** Makes a store answer after a while, or NEVER. `state` tells what became of the calls. */
     const slow = (store: any, delays: {exists?: number, read?: number}, holds?: {key: string, bytes: Buffer}) => {
-        const state = {since: [] as number[], reads: [] as PassThrough[]}
+        const state = {since: [] as number[], signals: [] as AbortSignal[], reads: [] as PassThrough[]}
         const {exists, createReadStream} = store
         undos.push(() => { store.exists = exists; store.createReadStream = createReadStream })
         const after = (ms: number | undefined, fn: () => void) => { if (ms !== NEVER) { setTimeout(fn, ms || 0) } }
         store.exists = (opts: any, cb: any) => {
             state.since.push(Date.now())
+            state.signals.push(opts.signal)
             const key = typeof opts === 'string' ? opts : opts.key
             after(delays.exists, () => cb(null, !!holds && holds.key === key, holds && holds.bytes.length))
         }
@@ -179,6 +180,59 @@ describe('stalled object store', function() {
         }
     })
 
+    it('stops the lookup, and asks no further store, once another source has won', async function() {
+        const {url, request} = external()
+        const uploads = slow(common.uploadStore, {exists: NEVER})
+        const archive = slow(patchedCommon.retentionStore, {exists: 0})
+        sources[url] = async () => ok(mirrored)
+        const t0 = Date.now()
+        assert.equal(await widthOf((await needle('get', request)).body), 50)
+        assert.equal(uploads.signals[0].aborted, true)
+        assert(Date.now() - t0 < STORE_OP_TIMEOUT_MS, 'stopped, not timed out')
+        await new Promise((resolve) => setTimeout(resolve, STORE_OP_TIMEOUT_MS))
+        assert.equal(archive.since.length, 0)
+    })
+
+    for (const [what, fail] of [
+        ['lookup', (store: any) => { store.exists = (_opts: any, cb: any) => cb(new Error('connection refused')) }],
+        ['read', (store: any) => {
+            store.createReadStream = () => {
+                const out = new PassThrough()
+                setImmediate(() => out.destroy(new Error('connection reset')))
+                return out
+            }
+        }],
+    ] as const) {
+        it(`keeps nothing of another source when the ${ what } of the archive fails at once`, async function() {
+            const {url, key, request} = external()
+            slow(patchedCommon.retentionStore, {}, {key, bytes: stored})
+            fail(patchedCommon.retentionStore)
+            sources[url] = async () => ok(mirrored)
+            const res = await needle('get', request)
+            assert.equal(await widthOf(res.body), 50)
+            assert.equal(res.headers['cache-control'], TEMPORARY)
+            assert.equal(await storeExists(common.proxyStore, key), false)
+        })
+    }
+
+    it('never writes over an upload that could not be read with what another source answers', async function() {
+        const {key, url} = upload()
+        await storeWrite(common.uploadStore, key, stored)
+        mockProfiles.stalledupload = {...mockProfiles.foo, name: 'stalledupload', metadata: {profile: {profile_image: url}}}
+        undos.push(() => { delete mockProfiles.stalledupload })
+        slow(common.uploadStore, {}, {key, bytes: stored})
+        ;(common.uploadStore as any).createReadStream = () => {
+            const out = new PassThrough()
+            setImmediate(() => out.destroy(new Error('connection reset')))
+            return out
+        }
+        sources[url] = async () => ok(mirrored)
+        const res = await needle('get', `http://localhost:${ port }/u/stalledupload/avatar/64`)
+        assert.equal(res.statusCode, 200)
+        for (const undo of undos.splice(0)) { undo() }
+        assert.equal((await readStream(common.uploadStore.createReadStream(key) as any)).equals(stored), true)
+    })
+
     it('keeps another source that wins once every store has said that it has nothing', async function() {
         const {url, key, request} = external()
         slow(patchedCommon.retentionStore, {exists: STORE_OP_TIMEOUT_MS - 130})
@@ -250,8 +304,7 @@ describe('stalled object store', function() {
             sources[url] = async () => ok(mirrored)
             const res = await needle('get', request)
             assert.equal(await widthOf(res.body), 50)
-            const left = await readStream(store().createReadStream(key) as any)
-            assert.equal(left.equals(page), kept)
+            assert.equal(await storeExists(store(), key), kept)
         })
     }
 

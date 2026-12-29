@@ -23,12 +23,16 @@ type FetchOptions = Pick<NonNullable<Parameters<typeof fetchImageWithFallbacks>[
 
 /**
  * The first place that says it holds `key`; 'none' when each of them said no,
- * 'unknown' when none said yes and at least one did not say.
+ * 'unknown' when none said yes and at least one did not say. `stop` ends it early.
  */
-export async function findPlace(places: Place[], key: string, deadlineAt: number, log: any): Promise<Place | 'none' | 'unknown'> {
+export async function findPlace(
+    places: Place[], key: string, deadlineAt: number, log: any, stop?: AbortSignal,
+): Promise<Place | 'none' | 'unknown'> {
     let unknown = false
     for (const place of places) {
-        const held = await storeExistsBounded(place.store, key, budgetSignal(deadlineAt, STORE_OP_TIMEOUT_MS), log, place.what)
+        if (stop && stop.aborted) { return 'unknown' }
+        const budget = budgetSignal(deadlineAt, STORE_OP_TIMEOUT_MS)
+        const held = await storeExistsBounded(place.store, key, stop ? AbortSignal.any([stop, budget]) : budget, log, place.what)
         if (held) { return place }
         unknown = unknown || held === undefined
     }
@@ -57,9 +61,10 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | typeof LA
  * both have nothing, `fetch` is asked for the default image, inside the same deadline.
  *
  * Until every place has said no, a fetched image is a temporary answer, never
- * stored: the archives hold originals that are gone at their source, and an old
- * image host may well answer with some other picture. For the same reason a failed
- * fetch marks the URL as dead only when no place says that it holds the original.
+ * stored: the archives hold originals that are gone at their source, an old image
+ * host may well answer with some other picture, and an upload must not be written
+ * over. For the same reason a failed fetch marks the URL as dead only when no place
+ * says that it holds the original.
  */
 export async function originalOrFetch({places, key, deadlineAt, log, fetch, check, impatient}: {
     places: Place[]
@@ -72,13 +77,15 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
     /** The caller has another answer ready: a store that is late is an OptionalFetchError. */
     impatient?: boolean
 }): Promise<Original> {
-    const fetchedImage = ({res, isFallback}: Fetched): ServedImage => isFallback
-        ? fallbackImage(res.body, 'every mirror failed, default substituted')
-        : realImage(res.body)
     const stop = new AbortController()
     let place: Place | 'none' | 'unknown' | undefined
-    const lookup = findPlace(places, key, impatient ? Math.min(deadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS) : deadlineAt, log)
-        .then((found) => place = found)
+    const lookup = findPlace(
+        places, key, impatient ? Math.min(deadlineAt, Date.now() + STORE_LOOKUP_WAIT_MS) : deadlineAt, log, stop.signal,
+    ).then((found) => place = found)
+    const fetchedImage = ({res, isFallback}: Fetched): ServedImage => {
+        if (isFallback) { return fallbackImage(res.body, 'every mirror failed, default substituted') }
+        return place === 'none' ? realImage(res.body) : passthroughImage(res.body, 'fetched while a store may hold the original')
+    }
     const read = lookup.then(async (found): Promise<Original | undefined> => {
         if (typeof found === 'string' || stop.signal.aborted) { return undefined }
         try {
@@ -126,8 +133,5 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
         // the signal has ended the walk already, so this only asks for the default image
         return {image: fetchedImage(await fetch({deadlineAt, signal: stop.signal}))}
     }
-    if ('image' in answer) { return answer }
-    return {image: place === 'none'
-        ? fetchedImage(answer)
-        : passthroughImage(answer.res.body, 'fetched while a store that may hold the original was late')}
+    return 'image' in answer ? answer : {image: fetchedImage(answer)}
 }
