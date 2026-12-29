@@ -193,18 +193,19 @@ export async function storeStatBounded(
  * consume the fetch budget before the first candidate was tried; with a budget
  * from `budgetSignal` the request loses one bounded wait and carries on to the
  * fetch path or the placeholder. A genuine error is logged and treated the same
- * way: the fetch path is the fallback for a store that cannot answer.
+ * way: the fetch path is the fallback for a store that cannot answer. Both are
+ * `undefined`, for a caller that must tell them from a store that said no.
  */
 export async function storeExistsBounded(
     store: AbstractBlobStore, key: string, signal: AbortSignal, log: any, what: string,
-): Promise<boolean> {
+): Promise<boolean | undefined> {
     try {
         return await storeExists(store, key, signal)
     } catch (err) {
         log.warn({ err: (err as Error).message, key, what }, isStoreAbort(err)
             ? 'store lookup timed out, treating as absent'
             : 'store lookup failed, treating as absent')
-        return false
+        return undefined
     }
 }
 

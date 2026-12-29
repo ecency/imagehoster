@@ -549,7 +549,8 @@ describe('proxy', function() {
             const elapsed = Date.now() - t0
             assert.equal(res.statusCode, 200)
             assert.equal((await sharp(res.body).metadata()).width, 100, 'the fetch path served the real image')
-            assert.equal(res.headers['cache-control'], 'public,max-age=31536000,immutable')
+            // not for a year: that store may hold the original of a source that now shows something else (#99)
+            assert.equal(res.headers['cache-control'], 'public,max-age=3600')
             assert(hung >= 1, 'the stalled lookup was attempted')
             // store_op_timeout_ms is 300 in the test config: one bounded wait, then the fetch
             assert(elapsed < 3000, `request took ${ elapsed }ms; the stalled lookup must cost at most one store budget`)

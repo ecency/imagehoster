@@ -476,9 +476,10 @@ export function s3RequestHandlerOptions(overrides: Partial<{connectionTimeout: n
  * at most this long, further clamped to what is left of the request's fetch
  * deadline, so a stall costs the request one bounded wait and then falls
  * through to the fetch path or the placeholder instead of eating the whole
- * budget. A read of an original the store does hold may take three times this
- * (SERVE_READ_TIMEOUT_MS): on the serve route, which has no fetch to fall through
- * to and answers 504 past it, and next to the fetch on the others.
+ * budget. A read of an original the store does hold may take longer: three times
+ * this (SERVE_READ_TIMEOUT_MS) on the serve route, which has no fetch to fall
+ * through to and answers 504 past it, and up to the fetch deadline on the others,
+ * next to the fetch (see stored-original.ts).
  * Configurable as `store_op_timeout_ms` (tests set it low).
  */
 export const STORE_OP_TIMEOUT_MS = (() => {

@@ -278,6 +278,8 @@ export async function fetchImageWithFallbacks(
         optional?: boolean
         /** Ends the walk: the candidate being asked is cut off and no other is tried. */
         signal?: AbortSignal
+        /** Whether a walk that fails may go into the negative cache. Unless given, only an `optional` one may not. */
+        rememberDead?: boolean | Promise<boolean>
     } = {}
 ): Promise<{ res: NeedleResponse; isFallback: boolean }> {
     const skipUrls = (options.skipUrls !== undefined && options.skipUrls !== null) ? options.skipUrls : []
@@ -373,6 +375,7 @@ export async function fetchImageWithFallbacks(
                 }
                 ctxLog.warn({ candidate: redactUrlForLog(candidate), code: res && res.statusCode }, 'Fetch failed status')
             } catch (e) {
+                if (options.signal && options.signal.aborted) { break }
                 if (e instanceof FallbackChainAbortError) {
                     // Abandon the chain entirely — handing the same URL to the
                     // public mirrors would just have THEM follow the redirects
@@ -398,7 +401,8 @@ export async function fetchImageWithFallbacks(
             }
         }
         upstreamAsked = attempted > 0
-        if (!chainAborted && attempted > 0 && !options.optional) {
+        if (!chainAborted && attempted > 0
+            && (options.rememberDead === undefined ? !options.optional : await options.rememberDead)) {
             // Only a chain that failed terminally at every hop is remembered for the
             // full TTL; if any hop merely timed out or errored, keep it brief.
             // An aborted chain is NOT negative-cached: a blacklist block has its

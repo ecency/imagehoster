@@ -13,7 +13,7 @@ import { budgetSignal, FETCH_DEADLINE_MS, STORE_OP_TIMEOUT_MS } from './constant
 import { APIError } from './error'
 import { originalOrFetch, Place } from './stored-original'
 import {
-  cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, realImage, ServedImage,
+  cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isRealImage, realImage, ServedImage,
   storeImage, worstOf,
 } from './served-image'
 import {
@@ -254,14 +254,11 @@ async function handleAvatar(ctx: KoaContext) {
   // empty the CDN.
   let tooLargeToStore = false
 
-  let origin: ServedImage
-  let contentType: string
-
   // The archive holds originals whose upstream is gone. An origin, not a cache, so
   // cache-bypass flags deliberately do not skip it.
   const places: Place[] = shouldBypassCache ? [] : [{ store: origStore, what: 'original' }]
   if (retentionStore) { places.push({ store: retentionStore, what: 'retention original' }) }
-  const { original, fetched } = await originalOrFetch({
+  const original = await originalOrFetch({
     places, key: origKey, deadlineAt: fetchDeadlineAt, log: ctx.log,
     fetch: (options) => fetchImageWithFallbacks(urlString, urlParams, ctx.get('user-agent') || 'EcencyProxy/1.0 (+https://github.com/ecency)', DefaultAvatar, ctx.log, { skipNegativeCache: !!invalidate, ...options }),
   }).catch((cause) => {
@@ -269,30 +266,25 @@ async function handleAvatar(ctx: KoaContext) {
     throw new APIError({ cause, code: APIError.Code.InvalidImage })
   })
 
-  if (original) {
-    ctx.tag({ store: original.store === origStore ? 'original' : 'retention' })
-    origin = realImage(original.bytes)
-    contentType = await mimeMagic(origin.bytes)
+  const origin = original.image
+  let contentType = await mimeMagic(origin.bytes)
+  if (original.place) {
+    ctx.tag({ store: original.place.store === origStore ? 'original' : 'retention' })
   } else {
     ctx.tag({ store: 'fetch' })
-    const res = fetched.res
-    origin = fetched.isFallback
-      ? fallbackImage(res.body, 'every mirror failed, default substituted')
-      : realImage(res.body)
-    contentType = await mimeMagic(origin.bytes)
 
     // A fallback here is the default avatar's bytes, not this user's image.
     // storeImage refuses to persist it under the user's key regardless; the
     // explicit check is what keeps the purge and the log honest.
-    if (!isFallbackImage(origin)) {
+    if (isRealImage(origin)) {
       try {
-        if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
+        if (origin.bytes.length <= Number.parseInt(config.get('max_image_size'))) {
           ctx.log.debug('storing original %s', origKey)
           await storeImage(origStore, origKey, origin, storeSignal())
           purgeAccount()
         } else {
           tooLargeToStore = true
-          ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
+          ctx.log.debug('not-storing original %s (bytes=%d)', origKey, origin.bytes.length)
         }
       } catch (err) {
         ctx.log.error({ err, origKey }, 'failed to store original avatar image')

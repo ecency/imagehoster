@@ -39,7 +39,9 @@ export interface FallbackImage<T = Buffer> {
  * possibly not what this client can display: it is never stored under the
  * variant key, it carries its own ETag so a client that cached it is not told
  * "not modified" by the real variant once a later render succeeds, and it is
- * fresh for an hour rather than a year.
+ * fresh for an hour rather than a year. Also what another source answered while a
+ * store that may hold the original was late (see stored-original.ts), and any
+ * render of it: a real picture, but maybe not the one we keep.
  */
 export interface PassthroughImage<T = Buffer> {
     readonly kind: 'passthrough'

@@ -11,8 +11,8 @@ import {app} from './../src/app'
 import * as common from './../src/common'
 import {DEFAULT_FALLBACK_IMAGE_URL, SERVICE_BASE_URL, STORE_OP_TIMEOUT_MS} from './../src/constants'
 import * as utils from './../src/utils'
-import {base58Enc, getUrlHashKey, storeWrite} from './../src/utils'
-import {mockProfiles} from './index'
+import {base58Enc, getUrlHashKey, readStream, storeExists, storeRemove, storeWrite} from './../src/utils'
+import {mockProfiles, purgedDuring} from './index'
 
 /**
  * A store that holds an original but is slow to say so (#99). In the test config a
@@ -79,12 +79,12 @@ describe('stalled object store', function() {
     const NEVER = Infinity
     /** Makes a store answer after a while, or NEVER. `state` tells what became of the calls. */
     const slow = (store: any, delays: {exists?: number, read?: number}, holds?: {key: string, bytes: Buffer}) => {
-        const state = {lookups: [] as AbortSignal[], reads: [] as PassThrough[]}
+        const state = {since: [] as number[], reads: [] as PassThrough[]}
         const {exists, createReadStream} = store
         undos.push(() => { store.exists = exists; store.createReadStream = createReadStream })
         const after = (ms: number | undefined, fn: () => void) => { if (ms !== NEVER) { setTimeout(fn, ms || 0) } }
         store.exists = (opts: any, cb: any) => {
-            if (opts.signal) { state.lookups.push(opts.signal) }
+            state.since.push(Date.now())
             const key = typeof opts === 'string' ? opts : opts.key
             after(delays.exists, () => cb(null, !!holds && holds.key === key, holds && holds.bytes.length))
         }
@@ -103,11 +103,13 @@ describe('stalled object store', function() {
         const url = `${ SERVICE_BASE_URL }/${ key }/photo.png`
         return {key, url, request: `http://localhost:${ port }/p/${ base58Enc(url) }`}
     }
+    const keyOf = (url: string) => 'U' + multihash.toB58String(multihash.encode(createHash('sha1').update(url).digest(), 'sha1'))
     const external = () => {
         const url = `https://stalled.example.com/${ Date.now() }-${ n++ }.png`
-        return {url, key: 'U' + multihash.toB58String(multihash.encode(createHash('sha1').update(url).digest(), 'sha1')), request: `http://localhost:${ port }/p/${ base58Enc(url) }`}
+        return {url, key: keyOf(url), request: `http://localhost:${ port }/p/${ base58Enc(url) }`}
     }
     const IMMUTABLE = 'public,max-age=31536000,immutable'
+    const TEMPORARY = 'public,max-age=3600'
 
     it('serves an upload whose read answers after the store budget when nobody else has it', async function() {
         const {key, request} = upload()
@@ -125,7 +127,7 @@ describe('stalled object store', function() {
         sources[url] = async () => ok(mirrored)
         const res = await needle('get', request)
         assert.equal(await widthOf(res.body), 50)
-        assert.equal(res.headers['cache-control'], IMMUTABLE)
+        assert.equal(res.headers['cache-control'], TEMPORARY, 'the store may still have the last word')
         assert.equal(state.reads.length, 1, 'one read, not one per attempt')
         assert.equal(state.reads[0].destroyed, true, 'the stalled read must be released')
     })
@@ -145,11 +147,11 @@ describe('stalled object store', function() {
         const {url, request} = external()
         const state = slow(common.uploadStore, {exists: NEVER})
         sources[url] = async () => ok(mirrored)
-        let lookupOver: boolean | undefined
-        onAsk = () => { if (lookupOver === undefined) { lookupOver = state.lookups[0].aborted } }
+        let waited: number | undefined
+        onAsk = () => { if (waited === undefined) { waited = Date.now() - state.since[0] } }
         const res = await needle('get', request)
         assert.equal(await widthOf(res.body), 50)
-        assert.equal(lookupOver, false, 'the upstream must be asked while the lookup still has budget')
+        assert(waited! < STORE_OP_TIMEOUT_MS * 2 / 3, `the upstream was asked ${ waited }ms into the stalled lookup`)
     })
 
     it('serves the archived original when its lookup answers late and the upstream is gone', async function() {
@@ -158,6 +160,54 @@ describe('stalled object store', function() {
         const res = await needle('get', request)
         assert.equal(await widthOf(res.body), 40, 'the archived image, not the default one')
         assert.equal(res.headers['cache-control'], IMMUTABLE)
+    })
+
+    it('keeps nothing of another source that wins while the archive may hold the original', async function() {
+        const {url, key, request} = external()
+        slow(patchedCommon.retentionStore, {exists: STORE_OP_TIMEOUT_MS - 80}, {key, bytes: stored})
+        // the picture an image host puts in the place of one it removed
+        sources[url] = async () => ok(mirrored)
+        const res = await needle('get', request)
+        assert.equal(await widthOf(res.body), 50)
+        assert.equal(res.headers['cache-control'], TEMPORARY)
+        for (const undo of undos.splice(0)) { undo() }
+        await storeWrite(patchedCommon.retentionStore, key, stored)
+        for (const query of ['', '?width=30&mode=fit']) {
+            const later = await needle('get', request + query)
+            assert.equal((await sharp(later.body).stats()).channels[0].mean < 100, true, 'the archived picture, once the archive answers')
+            assert.equal(later.headers['cache-control'], IMMUTABLE)
+        }
+    })
+
+    it('keeps another source that wins once every store has said that it has nothing', async function() {
+        const {url, key, request} = external()
+        slow(patchedCommon.retentionStore, {exists: STORE_OP_TIMEOUT_MS - 130})
+        sources[url] = () => new Promise((resolve) => setTimeout(() => resolve(ok(mirrored)), 200))
+        const res = await needle('get', request)
+        assert.equal(await widthOf(res.body), 50)
+        assert.equal(res.headers['cache-control'], IMMUTABLE)
+        assert.equal(await storeExists(common.proxyStore, key), true)
+    })
+
+    it('remembers a dead URL when the stores were slow to say that they do not have it', async function() {
+        const {url, request} = external()
+        slow(patchedCommon.retentionStore, {exists: STORE_OP_TIMEOUT_MS - 130})
+        assert.equal(await widthOf((await needle('get', request)).body), 60)
+        sources[url] = async () => ok(mirrored)
+        assert.equal(await widthOf((await needle('get', request)).body), 60, 'skipped as recently dead')
+    })
+
+    it('does not remember a URL as dead when the read of its stored original failed', async function() {
+        const {url, key, request} = external()
+        slow(patchedCommon.retentionStore, {read: NEVER}, {key, bytes: stored})
+        patchedCommon.retentionStore.createReadStream = () => {
+            const out = new PassThrough()
+            setImmediate(() => out.destroy(new Error('connection reset')))
+            return out
+        }
+        assert.equal(await widthOf((await needle('get', request)).body), 60)
+        sources[url] = async () => ok(mirrored)
+        assert.equal(await widthOf((await needle('get', request)).body), 50, 'asked again')
     })
 
     it('keeps waiting for the store when another source answers with something else than an image', async function() {
@@ -190,6 +240,21 @@ describe('stalled object store', function() {
         assert.equal(await widthOf((await needle('get', request)).body), 60, 'skipped as recently dead')
     })
 
+    for (const [where, store, kept] of [
+        ['cached', () => common.proxyStore, false], ['archived', () => patchedCommon.retentionStore, true],
+    ] as const) {
+        it(`fetches again when the ${ where } original is not an image, and ${ kept ? 'keeps' : 'drops' } the stored one`, async function() {
+            const {url, key, request} = external()
+            const page = Buffer.from('<!DOCTYPE html><html><body>Not found</body></html>')
+            await storeWrite(store(), key, page)
+            sources[url] = async () => ok(mirrored)
+            const res = await needle('get', request)
+            assert.equal(await widthOf(res.body), 50)
+            const left = await readStream(store().createReadStream(key) as any)
+            assert.equal(left.equals(page), kept)
+        })
+    }
+
     for (const [what, delays] of [['lookup', {exists: NEVER}], ['read', {read: NEVER}]] as const) {
         it(`answers an AVIF upgrade with the stored WebP when the ${ what } of the original stalls`, async function() {
             const {key, request} = upload()
@@ -210,11 +275,53 @@ describe('stalled object store', function() {
         })
     }
 
+    it('answers an AVIF upgrade of an external image with the stored WebP, without a fetch, when the archive stalls', async function() {
+        const {url, request} = external()
+        const large = await sharp({create: {width: 900, height: 700, channels: 3, background: '#2266aa'}}).png().toBuffer()
+        sources[url] = async () => ok(large)
+        const ask = () => needle('get', `${ request }?width=800&mode=fit&format=match`, null, {headers: {accept: 'image/avif,image/webp,*/*'}})
+        assert.equal((await ask()).headers['content-type'], 'image/webp', 'WebP first')
+        await storeRemove(common.proxyStore, keyOf(url)) // pruned, or too large to keep
+        asked = []
+        const state = slow(common.uploadStore, {exists: NEVER})
+        slow(patchedCommon.retentionStore, {exists: NEVER})
+        const t0 = Date.now()
+        const res = await ask()
+        assert(Date.now() - t0 < STORE_OP_TIMEOUT_MS, 'one short wait for all the stores')
+        assert.equal(res.headers['content-type'], 'image/webp')
+        assert.deepEqual(asked, [], 'a store that does not answer is no reason to fetch')
+        assert.equal(state.since.length, 1, 'and is not asked twice')
+    })
+
+    it('serves an avatar in a format only the renderer knows when the archive is slow to say no', async function() {
+        const url = `https://stalled.example.com/tiff-${ Date.now() }`
+        mockProfiles.stalledtiff = {...mockProfiles.foo, name: 'stalledtiff', metadata: {profile: {profile_image: url}}}
+        undos.push(() => { delete mockProfiles.stalledtiff })
+        const tiff = await sharp({create: {width: 64, height: 64, channels: 3, background: '#ff0000'}}).tiff().toBuffer()
+        slow(patchedCommon.retentionStore, {exists: STORE_OP_TIMEOUT_MS - 130})
+        sources[url] = async () => ok(tiff)
+        const res = await needle('get', `http://localhost:${ port }/u/stalledtiff/avatar/64`)
+        const {channels} = await sharp(res.body).stats()
+        assert(channels[0].mean > 240 && channels[1].mean < 20, 'the avatar, not the default one')
+    })
+
+    it('purges no copies of an avatar that it does not keep', async function() {
+        const url = `https://stalled.example.com/unkept-${ Date.now() }.png`
+        mockProfiles.stalledunkept = {...mockProfiles.foo, name: 'stalledunkept', metadata: {profile: {profile_image: url}}}
+        undos.push(() => { delete mockProfiles.stalledunkept })
+        slow(patchedCommon.retentionStore, {exists: NEVER})
+        sources[url] = async () => ok(mirrored)
+        const purged = await purgedDuring(() => needle('get', `http://localhost:${ port }/u/stalledunkept/avatar/64`))
+        assert.deepEqual(purged, [])
+        assert.equal(await storeExists(common.proxyStore, getUrlHashKey(url)), false)
+    })
+
     for (const [kind, path, field] of [['avatar', 'avatar/64', 'profile_image'], ['cover', 'cover', 'cover_image']]) {
         it(`serves an archived ${ kind } whose read answers late when its upstream is gone`, async function() {
             const url = `https://stalled.example.com/${ kind }-${ Date.now() }.png`
             const name = `stalled${ kind }`
             mockProfiles[name] = {...mockProfiles.foo, name, metadata: {profile: {[field]: url}}}
+            undos.push(() => { delete mockProfiles[name] })
             const mark = await picture(64, 64, '#ff0000')
             slow(patchedCommon.retentionStore, {read: STORE_OP_TIMEOUT_MS + 250}, {key: getUrlHashKey(url), bytes: mark})
             const res = await needle('get', `http://localhost:${ port }/u/${ name }/${ path }`)
