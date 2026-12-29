@@ -399,12 +399,13 @@ export async function getRatelimit(account: string, max: number, duration: numbe
 /** Blob storage — only initialized in worker processes. */
 
 import { S3Client } from '@aws-sdk/client-s3'
-import { S3_MAX_ATTEMPTS, s3RequestHandlerOptions, UPLOAD_WRITE_MAX_ATTEMPTS, UPLOAD_WRITE_REQUEST_TIMEOUT_MS } from './constants'
+import { S3_MAX_ATTEMPTS, s3RequestHandlerOptions, SERVE_READ_TIMEOUT_MS, UPLOAD_WRITE_MAX_ATTEMPTS, UPLOAD_WRITE_REQUEST_TIMEOUT_MS } from './constants'
 import { S3BlobStore } from './s3-store'
 import { ShardedFsStore } from './sharded-fs-store'
 
 let s3Client: S3Client | undefined
 let uploadWriteClient: S3Client | undefined
+let originalReadClient: S3Client | undefined
 function newS3Client(requestHandler: ReturnType<typeof s3RequestHandlerOptions>, maxAttempts: number): S3Client {
     const rawEndpoint = config.get('S3_ENDPOINT') as string
     const endpoint = rawEndpoint.includes('://') ? rawEndpoint : `https://${rawEndpoint}`
@@ -444,6 +445,9 @@ function loadStore(key: string): AbstractBlobStore {
             // constants.ts. The SDK builds its NodeHttpHandler from this object.
             s3Client = newS3Client(s3RequestHandlerOptions(), S3_MAX_ATTEMPTS)
         }
+        // GETs of originals wait as long as their signal allows; see SERVE_READ_TIMEOUT_MS
+        originalReadClient = originalReadClient || newS3Client(
+            s3RequestHandlerOptions({requestTimeout: SERVE_READ_TIMEOUT_MS}), S3_MAX_ATTEMPTS)
         let writeClient: S3Client | undefined
         if (key === 'upload_store') {
             // user uploads get longer PUT floors; see UPLOAD_WRITE_REQUEST_TIMEOUT_MS
@@ -453,6 +457,7 @@ function loadStore(key: string): AbstractBlobStore {
         }
         return new S3BlobStore({
             client: s3Client,
+            readClient: originalReadClient,
             writeClient,
             bucket: conf.get('s3_bucket'),
         }) as any

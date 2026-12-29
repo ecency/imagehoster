@@ -476,8 +476,9 @@ export function s3RequestHandlerOptions(overrides: Partial<{connectionTimeout: n
  * at most this long, further clamped to what is left of the request's fetch
  * deadline, so a stall costs the request one bounded wait and then falls
  * through to the fetch path or the placeholder instead of eating the whole
- * budget. The serve route, which has no fetch to fall through to, allows three
- * times this for an original of up to max_image_size and answers 504 past it.
+ * budget. A read of an original the store does hold may take three times this
+ * (SERVE_READ_TIMEOUT_MS): on the serve route, which has no fetch to fall through
+ * to and answers 504 past it, and next to the fetch on the others.
  * Configurable as `store_op_timeout_ms` (tests set it low).
  */
 export const STORE_OP_TIMEOUT_MS = (() => {
@@ -485,7 +486,20 @@ export const STORE_OP_TIMEOUT_MS = (() => {
     const v = Number(config.get('store_op_timeout_ms'))
     return Number.isSafeInteger(v) && v > 0 ? v : 5000
 })()
+/**
+ * The longest a read of a stored original may take. Also the request floor of the
+ * client those reads go through: an object that is stuck answers the request that
+ * waits for it, so a read is one long wait and not several short ones (#99). Every
+ * such read carries a signal, which is what ends it.
+ */
 export const SERVE_READ_TIMEOUT_MS = STORE_OP_TIMEOUT_MS * 3
+
+/**
+ * How long a request waits for a store to say whether it holds an original before
+ * it asks the other sources as well (see stored-original.ts). A healthy lookup
+ * takes milliseconds; the lookup itself keeps its STORE_OP_TIMEOUT_MS. 1.5s.
+ */
+export const STORE_LOOKUP_WAIT_MS = Math.round(STORE_OP_TIMEOUT_MS * 0.3)
 
 /**
  * An AbortSignal for one store call: `capMs`, or what is left until `deadlineAt`

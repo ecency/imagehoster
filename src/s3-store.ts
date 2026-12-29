@@ -6,16 +6,20 @@ export interface S3StoreOptions {
     bucket: string
     /** Client for PUTs when writes need different floors than reads; defaults to `client`. */
     writeClient?: S3Client
+    /** Client for GETs when they may wait longer than the other calls; defaults to `client`. */
+    readClient?: S3Client
 }
 
 export class S3BlobStore {
     private s3: S3Client
     private writeS3: S3Client
+    private readS3: S3Client
     private bucket: string
 
     constructor(opts: S3StoreOptions) {
         this.s3 = opts.client
         this.writeS3 = opts.writeClient || opts.client
+        this.readS3 = opts.readClient || opts.client
         this.bucket = opts.bucket
     }
 
@@ -23,7 +27,7 @@ export class S3BlobStore {
         const key = typeof opts === 'string' ? opts : opts.key
         const abortSignal: AbortSignal | undefined = typeof opts === 'string' ? undefined : opts.signal
         const passthrough = new PassThrough()
-        this.s3.send(new GetObjectCommand({
+        this.readS3.send(new GetObjectCommand({
             Bucket: this.bucket,
             Key: key,
         }), abortSignal ? { abortSignal } : undefined).then((res) => {

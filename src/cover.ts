@@ -6,6 +6,7 @@ import {URL} from 'url'
 
 import { getProfile, KoaContext, proxyStore, retentionStore, uploadStore } from './common'
 import { APIError } from './error'
+import { originalOrFetch, Place } from './stored-original'
 import {
   cacheControlFor, derive, etagFor, fallbackImage, FallbackImage, isFallbackImage, realImage, ServedImage,
   storeImage, worstOf,
@@ -25,10 +26,7 @@ import {
   mimeMagic,
   OutputFormat,
   purgeCache,
-  readStream,
   ScalingMode,
-  storeExists,
-  storeExistsBounded,
   storeStat,
   storeStatBounded,
   streamHeadBounded,
@@ -251,75 +249,49 @@ async function handleCover(ctx: KoaContext) {
   let origin: ServedImage
   let contentType: string
 
-  const haveLocalOriginal = await storeExistsBounded(origStore, origKey, storeSignal(), ctx.log, 'original') && !shouldBypassCache
-  // Archive of originals whose upstream is gone. An origin, not a cache, so
-  // cache-bypass flags deliberately do not skip it. An object-store outage must
-  // not fail the request, so any error falls through to the normal fetch path.
-  let retentionData: Buffer | undefined
-  if (!haveLocalOriginal && retentionStore) {
-    try {
-      if (await storeExistsBounded(retentionStore, origKey, storeSignal(), ctx.log, 'retention original')) {
-        const readSignal = storeSignal()
-        retentionData = await readStream(retentionStore.createReadStream({ key: origKey, signal: readSignal } as any), readSignal)
-      }
-    } catch (err) {
-      ctx.log.warn({ err: (err as Error).message, origKey }, 'retention store read failed, falling through to fetch')
-    }
-  }
+  // The archive holds originals whose upstream is gone. An origin, not a cache, so
+  // cache-bypass flags deliberately do not skip it.
+  const places: Place[] = shouldBypassCache ? [] : [{ store: origStore, what: 'original' }]
+  if (retentionStore) { places.push({ store: retentionStore, what: 'retention original' }) }
+  const { original, fetched } = await originalOrFetch({
+    places, key: origKey, deadlineAt: fetchDeadlineAt, log: ctx.log,
+    fetch: (options) => fetchImageWithFallbacks(urlString, urlParams, ctx.get('user-agent') || 'EcencyProxy/1.0 (+https://github.com/ecency)', DefaultCover, ctx.log, { skipNegativeCache: !!invalidate, ...options }),
+  }).catch((cause) => {
+    ctx.log.error(cause, 'Image fetch failed')
+    throw new APIError({ cause, code: APIError.Code.InvalidImage })
+  })
 
-  let localOriginal: Buffer | undefined
-  if (haveLocalOriginal) {
-    try {
-      const readSignal = storeSignal()
-      localOriginal = await readStream(origStore.createReadStream({ key: origKey, signal: readSignal } as any), readSignal)
-    } catch (err) {
-      // A stored original that cannot be read in time is treated like one that is
-      // not there: the fetch path below is the fallback
-      ctx.log.warn({ err: (err as Error).message, origKey }, 'stored original read failed, falling through to fetch')
-    }
-  }
-
-  if (localOriginal) {
-    ctx.tag({ store: 'original' })
-    origin = realImage(localOriginal)
-    contentType = await mimeMagic(origin.bytes)
-  } else if (retentionData) {
-    ctx.tag({ store: 'retention' })
-    origin = realImage(retentionData)
+  if (original) {
+    ctx.tag({ store: original.store === origStore ? 'original' : 'retention' })
+    origin = realImage(original.bytes)
     contentType = await mimeMagic(origin.bytes)
   } else {
     ctx.tag({ store: 'fetch' })
-    try {
-      const result = await fetchImageWithFallbacks(urlString, urlParams, ctx.get('user-agent') || 'EcencyProxy/1.0 (+https://github.com/ecency)', DefaultCover, ctx.log, { skipNegativeCache: !!invalidate, deadlineAt: fetchDeadlineAt })
-      const res = result.res
-      origin = result.isFallback
-        ? fallbackImage(res.body, 'every mirror failed, default substituted')
-        : realImage(res.body)
-      contentType = await mimeMagic(origin.bytes)
+    const res = fetched.res
+    origin = fetched.isFallback
+      ? fallbackImage(res.body, 'every mirror failed, default substituted')
+      : realImage(res.body)
+    contentType = await mimeMagic(origin.bytes)
 
-      // A fallback here is the default cover's bytes, not this user's image.
-      // storeImage refuses to persist it under the user's key regardless; the
-      // explicit check is what keeps the purge and the log honest.
-      if (!isFallbackImage(origin)) {
-        try {
-          if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
-            ctx.log.debug('storing original %s', origKey)
-            await storeImage(origStore, origKey, origin, storeSignal())
-            purgeAccount()
-          } else {
-            tooLargeToStore = true
-            ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
-          }
-        } catch (err) {
-          ctx.log.error({ err, origKey }, 'failed to store original cover image')
-          // Continue serving - storage failure shouldn't block response
+    // A fallback here is the default cover's bytes, not this user's image.
+    // storeImage refuses to persist it under the user's key regardless; the
+    // explicit check is what keeps the purge and the log honest.
+    if (!isFallbackImage(origin)) {
+      try {
+        if (res.body.length <= Number.parseInt(config.get('max_image_size'))) {
+          ctx.log.debug('storing original %s', origKey)
+          await storeImage(origStore, origKey, origin, storeSignal())
+          purgeAccount()
+        } else {
+          tooLargeToStore = true
+          ctx.log.debug('not-storing original %s (bytes=%d)', origKey, res.body.length)
         }
-      } else {
-        ctx.log.debug('not-storing original %s (kind=%s)', origKey, origin.kind)
+      } catch (err) {
+        ctx.log.error({ err, origKey }, 'failed to store original cover image')
+        // Continue serving - storage failure shouldn't block response
       }
-    } catch (cause) {
-      ctx.log.error(cause, 'Image fetch failed')
-      throw new APIError({ cause, code: APIError.Code.InvalidImage })
+    } else {
+      ctx.log.debug('not-storing original %s (kind=%s)', origKey, origin.kind)
     }
   }
 

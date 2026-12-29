@@ -276,6 +276,8 @@ export async function fetchImageWithFallbacks(
          * default image, no failure report.
          */
         optional?: boolean
+        /** Ends the walk: the candidate being asked is cut off and no other is tried. */
+        signal?: AbortSignal
     } = {}
 ): Promise<{ res: NeedleResponse; isFallback: boolean }> {
     const skipUrls = (options.skipUrls !== undefined && options.skipUrls !== null) ? options.skipUrls : []
@@ -315,6 +317,7 @@ export async function fetchImageWithFallbacks(
             ? urlString.replace('http://', 'https://')
             : null
         for (const candidate of urls) {
+            if (options.signal && options.signal.aborted) { break }
             if (remainingMs() < FETCH_MIN_REMAINING_MS) {
                 deadlineHit = true
                 ctxLog.warn({ urlString: redactUrlForLog(urlString), attempted }, 'Fetch deadline reached, stopping mirror walk')
@@ -338,13 +341,14 @@ export async function fetchImageWithFallbacks(
                 // Phase timers are re-armed per redirect leg, so they cannot bound a
                 // candidate on their own. The signal spans every hop because
                 // fetchWithGuardedRedirects spreads these opts into each one.
+                const wall = AbortSignal.timeout(clamped(FETCH_CANDIDATE_WALL_MS))
                 const res = await fetchWithGuardedRedirects(candidate, {
                     parse_response: false,
                     open_timeout: phase(FETCH_OPEN_TIMEOUT_MS),
                     response_timeout: phase(FETCH_RESPONSE_TIMEOUT_MS),
                     read_timeout: phase(FETCH_READ_TIMEOUT_MS),
                     user_agent: userAgent,
-                    signal: AbortSignal.timeout(clamped(FETCH_CANDIDATE_WALL_MS)),
+                    signal: options.signal ? AbortSignal.any([wall, options.signal]) : wall,
                     maxBytes: options.maxBytes,
                 })
 
