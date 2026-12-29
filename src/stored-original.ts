@@ -101,6 +101,9 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
         throw new OptionalFetchError(false)
     }
     if (first !== LATE) {
+        // 'unknown' this early is a store that fails at once. A dead URL is remembered all
+        // the same, or an outage would walk every mirror for each request; the mark hides
+        // nothing we hold, since the stores are always asked first.
         return first as Original | undefined
             || {image: fetchedImage(await fetch({deadlineAt, rememberDead: typeof place === 'string'}))}
     }
