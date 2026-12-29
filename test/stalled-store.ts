@@ -350,6 +350,15 @@ describe('stalled object store', function() {
         assert.equal(await widthOf((await needle('get', request)).body), 40, 'the archived image, not the default one')
     })
 
+    it('keeps waiting for the store when another source answers with a picture that cannot be read', async function() {
+        const {url, key, request} = external()
+        slow(patchedCommon.retentionStore, {read: STORE_OP_TIMEOUT_MS + 250}, {key, bytes: stored})
+        sources[url] = async () => ok(mirrored.subarray(0, 30)) // still says PNG
+        const res = await needle('get', request)
+        assert.equal(await widthOf(res.body), 40, 'the archived image')
+        assert.equal(res.headers['cache-control'], IMMUTABLE)
+    })
+
     it('serves an avatar from the archive, not in a format few clients can show, when its upstream sends that first', async function() {
         const url = `https://stalled.example.com/tiff-late-${ Date.now() }`
         mockProfiles.stalledtifflate = {...mockProfiles.foo, name: 'stalledtifflate', metadata: {profile: {profile_image: url}}}

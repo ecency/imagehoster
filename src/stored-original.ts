@@ -1,7 +1,8 @@
 /** Originals from our own stores, for the handlers that can also fetch them. */
 
 import {AbstractBlobStore} from 'abstract-blob-store'
-import {budgetSignal, SERVE_READ_TIMEOUT_MS, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './constants'
+import Sharp from 'sharp'
+import {budgetSignal, MAX_INPUT_PIXELS, SERVE_READ_TIMEOUT_MS, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './constants'
 import {fetchImageWithFallbacks, OptionalFetchError} from './fetch-image'
 import {fallbackImage, passthroughImage, realImage, ServedImage} from './served-image'
 import {AcceptedContentTypes, mimeMagic, readStream, storeExistsBounded} from './utils'
@@ -37,6 +38,16 @@ export async function findPlace(
         unknown = unknown || held === undefined
     }
     return unknown ? 'unknown' : 'none'
+}
+
+/**
+ * Whether fetched bytes may win over a store that is late. A dead host may well
+ * answer 200 with a page or a broken picture, and few clients can show a TIFF, which
+ * an avatar passes on: those only count when the store has nothing.
+ */
+async function isPicture(bytes: Buffer): Promise<boolean> {
+    if (!AcceptedContentTypes.includes((await mimeMagic(bytes)).toLowerCase())) { return false }
+    return Sharp(bytes, {failOn: 'none', limitInputPixels: MAX_INPUT_PIXELS}).metadata().then(() => true, () => false)
 }
 
 const LATE = Symbol('late')
@@ -124,11 +135,8 @@ export async function originalOrFetch({places, key, deadlineAt, log, fetch, chec
         if (!(err instanceof OptionalFetchError)) { log.warn({err: (err as Error).message, key}, 'fetch next to a late store failed') }
         return undefined
     })
-    // A dead host may well answer 200 with a page, and few clients can show a TIFF, which
-    // an avatar passes on: anything but these types only counts when the store has nothing
-    const picture = walk.then(async (fetched) =>
-        fetched && AcceptedContentTypes.includes((await mimeMagic(fetched.res.body)).toLowerCase()) ? fetched : undefined
-    ).catch(() => undefined)
+    const picture = walk.then(async (fetched) => fetched && await isPicture(fetched.res.body) ? fetched : undefined)
+        .catch(() => undefined)
     const answer = await Promise.race([read, picture]) || await read || await walk
     stop.abort()
     if (!answer) {
