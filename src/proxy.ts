@@ -853,7 +853,6 @@ async function handleProxy(ctx: KoaContext) {
             places, key: origKey, deadlineAt: fetchDeadlineAt, log: ctx.log,
             // the stored WebP answers when the original is late
             upgrade: avifUpgrade ? upgrade : undefined,
-            isPicture: async (bytes) => AcceptedContentTypes.includes((await mimeMagic(bytes)).toLowerCase()),
             // Validate stored data is actually an image — stale error pages or
             // truncated responses may have been cached by a previous request
             check: async (bytes, {store}) => {

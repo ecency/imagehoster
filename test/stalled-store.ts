@@ -9,7 +9,7 @@ import {PassThrough} from 'stream'
 
 import {app} from './../src/app'
 import * as common from './../src/common'
-import {DEFAULT_FALLBACK_IMAGE_URL, SERVE_READ_TIMEOUT_MS, SERVICE_BASE_URL, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './../src/constants'
+import {DEFAULT_FALLBACK_IMAGE_URL, SERVICE_BASE_URL, STORE_LOOKUP_WAIT_MS, STORE_OP_TIMEOUT_MS} from './../src/constants'
 import * as utils from './../src/utils'
 import {base58Enc, getUrlHashKey, readStream, storeExists, storeRemove, storeWrite} from './../src/utils'
 import {mockProfiles, purgedDuring} from './index'
@@ -350,17 +350,16 @@ describe('stalled object store', function() {
         assert.equal(await widthOf((await needle('get', request)).body), 40, 'the archived image, not the default one')
     })
 
-    it('lets any picture the renderer can read win for an avatar', async function() {
+    it('serves an avatar from the archive, not in a format few clients can show, when its upstream sends that first', async function() {
         const url = `https://stalled.example.com/tiff-late-${ Date.now() }`
         mockProfiles.stalledtifflate = {...mockProfiles.foo, name: 'stalledtifflate', metadata: {profile: {profile_image: url}}}
         undos.push(() => { delete mockProfiles.stalledtifflate })
         const tiff = await sharp({create: {width: 64, height: 64, channels: 3, background: '#ff0000'}}).tiff().toBuffer()
-        const state = slow(patchedCommon.retentionStore, {read: NEVER}, {key: getUrlHashKey(url), bytes: stored})
+        slow(patchedCommon.retentionStore, {read: STORE_OP_TIMEOUT_MS + 250}, {key: getUrlHashKey(url), bytes: await picture(64, 64, '#0000ff')})
         sources[url] = async () => ok(tiff)
-        const res = await needle('get', `http://localhost:${ port }/u/stalledtifflate/avatar/64`)
-        const {channels} = await sharp(res.body).stats()
-        assert(channels[0].mean > 240 && channels[1].mean < 20, 'the avatar, not the default one')
-        assert(state.ended[0] - state.since[0] < SERVE_READ_TIMEOUT_MS - 200, 'the read is stopped when the avatar is there, not when its time is up')
+        const res = await needle('get', `http://localhost:${ port }/u/stalledtifflate/avatar/64`, null, {headers: {accept: 'image/png,image/jpeg'}})
+        assert.equal(res.headers['content-type'], 'image/png')
+        assert((await sharp(res.body).stats()).channels[2].mean > 240, 'the archived picture')
     })
 
     it('answers an AVIF upgrade of an external image with the stored WebP, without a fetch, when the archive stalls', async function() {
